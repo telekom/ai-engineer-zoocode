@@ -1,10 +1,15 @@
 // pnpm --filter @roo-code/vscode-webview test src/components/chat/__tests__/CommandExecution.spec.tsx
 
 import React from "react"
-import { render, screen, fireEvent, act } from "@testing-library/react"
+import { render, screen, fireEvent, act, waitFor } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
+import i18next from "i18next"
 
 import { CommandExecution } from "../CommandExecution"
 import { ExtensionStateContext } from "../../../context/ExtensionStateContext"
+import { TooltipProvider } from "@src/components/ui/tooltip"
+import { TranslationContext } from "@src/i18n/TranslationContext"
+import enChat from "../../../i18n/locales/en/chat.json"
 
 // Mock dependencies
 vi.mock("react-use", () => ({
@@ -44,20 +49,37 @@ vi.mock("../CommandPatternSelector", () => ({
 // Mock ExtensionStateContext
 const mockExtensionState = {
 	terminalShellIntegrationDisabled: false,
+	destructiveCommandGuardEnabled: false,
 	allowedCommands: ["npm"],
 	deniedCommands: ["rm"],
 	setAllowedCommands: vi.fn(),
 	setDeniedCommands: vi.fn(),
 }
 
+// The status dot renders a tooltip once its label resolves, so the wrapper supplies a TooltipProvider.
 const ExtensionStateWrapper = ({ children }: { children: React.ReactNode }) => (
-	<ExtensionStateContext.Provider value={mockExtensionState as any}>{children}</ExtensionStateContext.Provider>
+	<ExtensionStateContext.Provider value={mockExtensionState as any}>
+		<TooltipProvider>{children}</TooltipProvider>
+	</ExtensionStateContext.Provider>
 )
 
 describe("CommandExecution", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 	})
+
+	// Since useEvent is mocked as a no-op vi.fn(), the component's onMessage
+	// handler is recorded in mock.calls[last][1]. We invoke it directly to
+	// simulate an incoming extension message. event.data must be an
+	// ExtensionMessage with type "commandExecutionStatus" and text holding
+	// the JSON-serialised CommandExecutionStatus payload.
+	const sendStatusMessage = (executionId: string, payload: Record<string, unknown>) => {
+		const mockedUseEvent = useEvent as unknown as ReturnType<typeof vi.fn>
+		const lastCall = mockedUseEvent.mock.calls[mockedUseEvent.mock.calls.length - 1]
+		const handler = lastCall?.[1] as ((e: MessageEvent) => void) | undefined
+		const data = { type: "commandExecutionStatus", text: JSON.stringify({ executionId, ...payload }) }
+		handler?.(new MessageEvent("message", { data }))
+	}
 
 	it("should render command without output", () => {
 		render(
@@ -108,6 +130,33 @@ describe("CommandExecution", () => {
 		// Check that the command is shown in the pattern selector
 		const selector = screen.getByTestId("command-pattern-selector")
 		expect(selector).toHaveTextContent("npm install express")
+	})
+
+	it("should hide the command pattern selector while destructive command guard is enabled", () => {
+		const state = {
+			...mockExtensionState,
+			destructiveCommandGuardEnabled: true,
+		}
+
+		render(
+			<ExtensionStateContext.Provider value={state as any}>
+				<CommandExecution executionId="test-1" text="npm install express" />
+			</ExtensionStateContext.Provider>,
+		)
+
+		expect(screen.getByTestId("code-block")).toHaveTextContent("npm install express")
+		expect(screen.queryByTestId("command-pattern-selector")).not.toBeInTheDocument()
+	})
+
+	it("should hide the command pattern selector for a denied command", () => {
+		render(
+			<ExtensionStateWrapper>
+				<CommandExecution executionId="test-1" text="rm -rf /tmp/example" isDenied />
+			</ExtensionStateWrapper>,
+		)
+
+		expect(screen.getByTestId("code-block")).toHaveTextContent("rm -rf /tmp/example")
+		expect(screen.queryByTestId("command-pattern-selector")).not.toBeInTheDocument()
 	})
 
 	it("should handle allow command change", () => {
@@ -608,19 +657,6 @@ Output:
 	})
 
 	describe("running status indicator", () => {
-		// Since useEvent is mocked as a no-op vi.fn(), the component's onMessage
-		// handler is recorded in mock.calls[last][1]. We invoke it directly to
-		// simulate an incoming extension message. event.data must be an
-		// ExtensionMessage with type "commandExecutionStatus" and text holding
-		// the JSON-serialised CommandExecutionStatus payload.
-		const sendStatusMessage = (executionId: string, payload: Record<string, unknown>) => {
-			const mockedUseEvent = useEvent as unknown as ReturnType<typeof vi.fn>
-			const lastCall = mockedUseEvent.mock.calls[mockedUseEvent.mock.calls.length - 1]
-			const handler = lastCall?.[1] as ((e: MessageEvent) => void) | undefined
-			const data = { type: "commandExecutionStatus", text: JSON.stringify({ executionId, ...payload }) }
-			handler?.(new MessageEvent("message", { data }))
-		}
-
 		it("should show the pulsing dot when status is started", async () => {
 			render(
 				<ExtensionStateWrapper>
@@ -806,6 +842,53 @@ Output:
 			expect(fragments.some((f) => f.includes("EOF"))).toBe(false)
 			expect(fragments.some((f) => f.includes("echo"))).toBe(false)
 			expect(fragments.some((f) => f.includes("hello"))).toBe(false)
+		})
+	})
+
+	describe("exit status tooltip", () => {
+		// The tooltip key must be written in i18next's namespace form ("ns:path").
+		// A dot-form key carries no namespace separator, so i18next misses and renders
+		// the raw key. This test renders the real exited branch and reads the tooltip
+		// the user sees, so a wrong key or a dropped exitCode interpolation fails it.
+		beforeAll(async () => {
+			await i18next.init({
+				lng: "en",
+				fallbackLng: "en",
+				resources: { en: { chat: enChat } },
+				interpolation: { escapeValue: false },
+			})
+		})
+
+		afterAll(() => {
+			i18next.removeResourceBundle("en", "chat")
+		})
+
+		it("renders the interpolated exit-status tooltip for an exited command", async () => {
+			const user = userEvent.setup()
+
+			render(
+				<TranslationContext.Provider value={{ t: i18next.getFixedT("en"), language: "en" }}>
+					<TooltipProvider delayDuration={0}>
+						<ExtensionStateWrapper>
+							<CommandExecution executionId="exec-tooltip-exited" text="npm start" />
+						</ExtensionStateWrapper>
+					</TooltipProvider>
+				</TranslationContext.Provider>,
+			)
+
+			await act(async () => {
+				sendStatusMessage("exec-tooltip-exited", { status: "exited", exitCode: 7 })
+			})
+
+			// The exited branch renders the status dot as the tooltip trigger.
+			const statusDot = document.querySelector(".rounded-full.size-2")
+			expect(statusDot).toBeInTheDocument()
+
+			await user.hover(statusDot as Element)
+
+			await waitFor(() => {
+				expect(screen.getByRole("tooltip")).toHaveTextContent("Exited with status 7")
+			})
 		})
 	})
 })

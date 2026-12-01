@@ -7,19 +7,33 @@ import {
 	poeDefaultModelId,
 	getPoeDefaultModelInfo,
 	type ModelInfo,
+	type ModelRecord,
 	type ReasoningEffortExtended,
 	ApiProviderError,
+	providerIdentifiers,
 } from "@roo-code/types"
 import { TelemetryService } from "@roo-code/telemetry"
 
-import { shouldUseReasoningBudget, shouldUseReasoningEffort, type ApiHandlerOptions } from "../../shared/api"
+import {
+	shouldUseReasoningBudget,
+	shouldUseReasoningEffort,
+	type ApiHandlerOptions,
+	type GetModelsOptions,
+} from "../../shared/api"
 
 import { convertToAiSdkMessages, convertToolsForAiSdk, processAiSdkStreamPart } from "../transform/ai-sdk"
 import { ApiStream } from "../transform/stream"
 
 import { BaseProvider } from "./base-provider"
-import type { SingleCompletionHandler, ApiHandlerCreateMessageMetadata, CompletePromptOptions } from "../index"
-import { getModelsFromCache } from "./fetchers/modelCache"
+import { NOT_PROVIDED } from "./constants"
+import type {
+	SingleCompletionHandler,
+	ApiHandlerCreateMessageMetadata,
+	CompletePromptOptions,
+	ModelCacheScope,
+} from "../index"
+import { getModels, getModelsFromCache } from "./fetchers/modelCache"
+import { getPoeModels } from "./fetchers/poe"
 
 const DEFAULT_THINKING_BUDGET = 8192
 
@@ -31,18 +45,46 @@ export class PoeHandler extends BaseProvider implements SingleCompletionHandler 
 		super()
 		this.options = options
 		this.poe = createPoe({
-			apiKey: options.poeApiKey ?? "not-provided",
+			apiKey: options.poeApiKey ?? NOT_PROVIDED,
 			baseURL: options.poeBaseUrl || undefined,
 		})
 	}
 
+	override getModelCacheScope(): ModelCacheScope {
+		return { urlScoped: true, keyScoped: true, authScoped: false }
+	}
+
+	async fetchModels(options: GetModelsOptions, signal?: AbortSignal): Promise<ModelRecord> {
+		const fetchOpts: [] | [{ signal: AbortSignal }] = signal ? [{ signal }] : []
+		return getPoeModels(options.apiKey, options.baseUrl, ...fetchOpts)
+	}
+
+	async ensureModelFetched(signal?: AbortSignal): Promise<void> {
+		await this.ensureCatalogLoaded(async () => {
+			const models = await getModels(
+				{
+					provider: providerIdentifiers.poe,
+					apiKey: this.options.poeApiKey,
+					baseUrl: this.options.poeBaseUrl,
+				},
+				this,
+			)
+			// getModels() does not cache an empty response, so an empty catalog must
+			// stay retryable instead of being memoized as a successful load.
+			return Object.keys(models).length > 0
+		}, signal)
+	}
+
 	override getModel() {
 		const id = this.options.apiModelId ?? poeDefaultModelId
-		const cached = getModelsFromCache({
-			provider: "poe",
-			apiKey: this.options.poeApiKey,
-			baseUrl: this.options.poeBaseUrl,
-		})
+		const cached = getModelsFromCache(
+			{
+				provider: providerIdentifiers.poe,
+				apiKey: this.options.poeApiKey,
+				baseUrl: this.options.poeBaseUrl,
+			},
+			this,
+		)
 		const info: ModelInfo = cached?.[id] ?? getPoeDefaultModelInfo()
 		return { id, info }
 	}
@@ -108,7 +150,9 @@ export class PoeHandler extends BaseProvider implements SingleCompletionHandler 
 			})
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : String(error)
-			TelemetryService.instance.captureException(new ApiProviderError(errorMessage, "poe", id, "createMessage"))
+			TelemetryService.instance.captureException(
+				new ApiProviderError(errorMessage, providerIdentifiers.poe, id, "createMessage"),
+			)
 			throw new Error(`Poe completion error: ${errorMessage}`)
 		}
 
@@ -133,12 +177,14 @@ export class PoeHandler extends BaseProvider implements SingleCompletionHandler 
 			}
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : String(error)
-			TelemetryService.instance.captureException(new ApiProviderError(errorMessage, "poe", id, "createMessage"))
+			TelemetryService.instance.captureException(
+				new ApiProviderError(errorMessage, providerIdentifiers.poe, id, "createMessage"),
+			)
 			throw new Error(`Poe streaming error: ${errorMessage}`)
 		}
 	}
 
-	async completePrompt(prompt: string, options?: CompletePromptOptions): Promise<string> {
+	async completePrompt(prompt: string, _options?: CompletePromptOptions): Promise<string> {
 		const { id } = this.getModel()
 		try {
 			const { text } = await generateText({
@@ -148,7 +194,9 @@ export class PoeHandler extends BaseProvider implements SingleCompletionHandler 
 			return text
 		} catch (error) {
 			const errorMessage = error instanceof Error ? error.message : String(error)
-			TelemetryService.instance.captureException(new ApiProviderError(errorMessage, "poe", id, "completePrompt"))
+			TelemetryService.instance.captureException(
+				new ApiProviderError(errorMessage, providerIdentifiers.poe, id, "completePrompt"),
+			)
 			throw new Error(`Poe completion error: ${errorMessage}`)
 		}
 	}

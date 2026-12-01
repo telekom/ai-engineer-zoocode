@@ -11,6 +11,7 @@ import {
 	isProviderName,
 	isRetiredProvider,
 	localProviders,
+	MODELS_BY_PROVIDER,
 	providerIdentifiers,
 	providerNames,
 	providerNamesSchema,
@@ -20,6 +21,8 @@ import {
 	retiredProviderNamesSchema,
 } from "../index.js"
 
+// Raw values are intentional here: these fixtures protect the persisted provider identifier contract.
+/* eslint-disable zoo/no-raw-provider-identifiers */
 const expectedProviderIdentifiers = [
 	"openrouter",
 	"vercel-ai-gateway",
@@ -31,9 +34,11 @@ const expectedProviderIdentifiers = [
 	"deepseek",
 	"opencode-go",
 	"kenari",
+	"nanogpt",
 	"ollama",
 	"lmstudio",
 	"vscode-lm",
+	"github-copilot",
 	"openai",
 	"fake-ai",
 	"anthropic",
@@ -68,6 +73,7 @@ const expectedRetiredProviderIdentifiers = [
 	"io-intelligence",
 	"roo",
 ]
+/* eslint-enable zoo/no-raw-provider-identifiers */
 
 describe("provider identifiers", () => {
 	it("preserves active provider serialized values", () => {
@@ -105,12 +111,20 @@ describe("provider identifiers", () => {
 			providerIdentifiers.moonshot,
 			providerIdentifiers.opencodeGo,
 			providerIdentifiers.kenari,
+			providerIdentifiers.nanogpt,
 			providerIdentifiers.kimiCode,
+			providerIdentifiers.friendli,
 		])
 		expect(localProviders).toEqual([providerIdentifiers.ollama, providerIdentifiers.lmstudio])
-		expect(internalProviders).toEqual([providerIdentifiers.vscodeLm])
+		expect(internalProviders).toEqual([providerIdentifiers.vscodeLm, providerIdentifiers.githubCopilot])
 		expect(customProviders).toEqual([providerIdentifiers.openai])
 		expect(fauxProviders).toEqual([providerIdentifiers.fakeAi])
+	})
+
+	it("keeps model provider ids aligned with their keys", () => {
+		for (const [identifier, providerModels] of Object.entries(MODELS_BY_PROVIDER)) {
+			expect(providerModels.id).toBe(identifier)
+		}
 	})
 
 	it("preserves provider category type guards", () => {

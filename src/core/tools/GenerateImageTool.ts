@@ -6,6 +6,7 @@ import {
 	IMAGE_GENERATION_MODEL_IDS,
 	IMAGE_GENERATION_MODELS,
 	getImageGenerationProvider,
+	providerIdentifiers,
 } from "@roo-code/types"
 import { Task } from "../task/Task"
 import { formatResponse } from "../prompts/responses"
@@ -148,14 +149,10 @@ export class GenerateImageTool extends BaseTool<"generate_image"> {
 			selectedModel = modelInfo?.value || IMAGE_GENERATION_MODEL_IDS[0]
 		}
 
-		// Use the provider selection
-		const modelProvider = imageProvider
-		const apiMethod = modelInfo?.apiMethod
-
 		// Validate API key for OpenRouter
 		const openRouterApiKey = state?.openRouterImageApiKey
 
-		if (imageProvider === "openrouter" && !openRouterApiKey) {
+		if (imageProvider === providerIdentifiers.openrouter && !openRouterApiKey) {
 			const errorMessage = t("tools:generateImage.openRouterApiKeyRequired")
 			await task.say("error", errorMessage)
 			pushToolResult(formatResponse.toolError(errorMessage))
@@ -242,8 +239,6 @@ export class GenerateImageTool extends BaseTool<"generate_image"> {
 
 			task.didEditFile = true
 
-			task.recordToolUsage("generate_image")
-
 			const fullImagePath = path.join(task.cwd, finalPath)
 
 			let imageUri = provider?.convertToWebviewUri?.(fullImagePath) ?? vscode.Uri.file(fullImagePath).toString()
@@ -258,7 +253,7 @@ export class GenerateImageTool extends BaseTool<"generate_image"> {
 		}
 	}
 
-	override async handlePartial(task: Task, block: ToolUse<"generate_image">): Promise<void> {
+	override async handlePartial(_task: Task, _block: ToolUse<"generate_image">): Promise<void> {
 		return
 	}
 }

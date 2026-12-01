@@ -1,9 +1,15 @@
 import { Anthropic } from "@anthropic-ai/sdk"
 import OpenAI from "openai"
 
-import { type ModelInfo, type ModelRecord, unboundDefaultModelId, unboundDefaultModelInfo } from "@roo-code/types"
+import {
+	type ModelInfo,
+	type ModelRecord,
+	providerIdentifiers,
+	unboundDefaultModelId,
+	unboundDefaultModelInfo,
+} from "@roo-code/types"
 
-import type { ApiHandlerOptions } from "../../shared/api"
+import type { ApiHandlerOptions, GetModelsOptions } from "../../shared/api"
 import { calculateApiCostOpenAI } from "../../shared/cost"
 
 import { convertToOpenAiMessages } from "../transform/openai-format"
@@ -11,10 +17,16 @@ import { ApiStream, ApiStreamUsageChunk } from "../transform/stream"
 import { getModelParams } from "../transform/model-params"
 import { OpenAiReasoningParams } from "../transform/reasoning"
 
-import { DEFAULT_HEADERS } from "./constants"
+import { DEFAULT_HEADERS, NOT_PROVIDED } from "./constants"
 import { getModels } from "./fetchers/modelCache"
+import { getUnboundModels } from "./fetchers/unbound"
 import { BaseProvider } from "./base-provider"
-import type { SingleCompletionHandler, ApiHandlerCreateMessageMetadata, CompletePromptOptions } from "../index"
+import type {
+	SingleCompletionHandler,
+	ApiHandlerCreateMessageMetadata,
+	CompletePromptOptions,
+	ModelCacheScope,
+} from "../index"
 import { handleOpenAIError } from "./utils/error-handler"
 import { applyRouterToolPreferences } from "./utils/router-tool-preferences"
 import { extractReasoningFromDelta } from "./utils/extract-reasoning"
@@ -54,7 +66,7 @@ export class UnboundHandler extends BaseProvider implements SingleCompletionHand
 
 		this.options = options
 
-		const apiKey = this.options.unboundApiKey ?? "not-provided"
+		const apiKey = this.options.unboundApiKey ?? NOT_PROVIDED
 
 		this.client = new OpenAI({
 			baseURL: "https://api.getunbound.ai/v1",
@@ -67,9 +79,33 @@ export class UnboundHandler extends BaseProvider implements SingleCompletionHand
 		})
 	}
 
+	override getModelCacheScope(): ModelCacheScope {
+		return { urlScoped: false, keyScoped: false, authScoped: false }
+	}
+
+	async fetchModels(options: GetModelsOptions, signal?: AbortSignal): Promise<ModelRecord> {
+		const fetchOpts: [] | [{ signal: AbortSignal }] = signal ? [{ signal }] : []
+		return getUnboundModels(options.apiKey, ...fetchOpts)
+	}
+
 	public async fetchModel() {
-		this.models = await getModels({ provider: "unbound", apiKey: this.options.unboundApiKey })
+		this.models = await getModels(
+			{
+				provider: providerIdentifiers.unbound,
+				apiKey: this.options.unboundApiKey,
+			},
+			this,
+		)
 		return this.getModel()
+	}
+
+	async ensureModelFetched(signal?: AbortSignal): Promise<void> {
+		await this.ensureCatalogLoaded(async () => {
+			await this.fetchModel()
+			// fetchModel() returns model info, not the catalog, so report emptiness
+			// from the catalog it assigned: an empty response must stay retryable.
+			return Object.keys(this.models).length > 0
+		}, signal)
 	}
 
 	override getModel() {
@@ -160,13 +196,13 @@ export class UnboundHandler extends BaseProvider implements SingleCompletionHand
 		for await (const chunk of stream) {
 			const delta = chunk.choices[0]?.delta
 
-			if (delta?.content) {
-				yield { type: "text", text: delta.content }
-			}
-
 			const reasoningText = extractReasoningFromDelta(delta)
 			if (reasoningText) {
 				yield { type: "reasoning", text: reasoningText }
+			}
+
+			if (delta?.content) {
+				yield { type: "text", text: delta.content }
 			}
 
 			// Handle native tool calls
@@ -192,7 +228,7 @@ export class UnboundHandler extends BaseProvider implements SingleCompletionHand
 		}
 	}
 
-	async completePrompt(prompt: string, options?: CompletePromptOptions): Promise<string> {
+	async completePrompt(prompt: string, _options?: CompletePromptOptions): Promise<string> {
 		const { id: model, maxTokens: max_tokens, temperature } = await this.fetchModel()
 
 		const openAiMessages: OpenAI.Chat.ChatCompletionMessageParam[] = [{ role: "system", content: prompt }]

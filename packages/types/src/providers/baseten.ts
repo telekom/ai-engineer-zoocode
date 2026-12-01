@@ -1,4 +1,13 @@
-import type { ModelInfo } from "../model.js"
+import { z } from "zod"
+
+import { type ModelInfo } from "../model.js"
+import { providerIdentifiers } from "../provider-identifiers.js"
+import {
+	API_MODEL_ID_FIELD,
+	apiModelIdProviderModelShape,
+	createModelIdAccessor,
+	createProviderDefinition,
+} from "./common.js"
 
 // Baseten
 // https://baseten.co/products/model-apis/
@@ -83,6 +92,32 @@ export const basetenModels = {
 		description:
 			"DeepSeek's hybrid reasoning model with efficient long context scaling with GPT-5 level performance",
 	},
+	"deepseek-ai/DeepSeek-V4-Pro": {
+		displayName: "DeepSeek V4 Pro",
+		maxTokens: 384_000,
+		contextWindow: 1_000_000,
+		supportsImages: false,
+		supportsPromptCache: true,
+		supportsMaxTokens: true,
+		inputPrice: 1.74,
+		outputPrice: 3.48,
+		cacheReadsPrice: 0.145,
+		description:
+			"DeepSeek V4 Pro is a 1.6T-parameter mixture-of-experts model with a 1M context window for advanced reasoning, coding, and agentic workloads.",
+	},
+	"deepseek-ai/DeepSeek-V4-Pro-0813": {
+		displayName: "DeepSeek V4 Pro 0813",
+		maxTokens: 384_000,
+		contextWindow: 1_000_000,
+		supportsImages: false,
+		supportsPromptCache: true,
+		supportsMaxTokens: true,
+		inputPrice: 1.32,
+		outputPrice: 3.96,
+		cacheReadsPrice: 0.132,
+		description:
+			"DeepSeek V4 Pro 0813 is a 1.6T-parameter mixture-of-experts model with a 1M context window for advanced reasoning, coding, and agentic workloads.",
+	},
 	"openai/gpt-oss-120b": {
 		maxTokens: 16_384,
 		contextWindow: 128_072,
@@ -132,3 +167,14 @@ export const basetenModels = {
 export type BasetenModelId = keyof typeof basetenModels
 
 export const basetenDefaultModelId = "zai-org/GLM-4.6" satisfies BasetenModelId
+
+export const basetenProviderDefinition = createProviderDefinition({
+	apiProvider: providerIdentifiers.baseten,
+	modelIdKey: API_MODEL_ID_FIELD,
+	getModelId: createModelIdAccessor(API_MODEL_ID_FIELD),
+	getDefaultModelId: () => basetenDefaultModelId,
+	schema: {
+		...apiModelIdProviderModelShape,
+		basetenApiKey: z.string().optional(),
+	},
+})

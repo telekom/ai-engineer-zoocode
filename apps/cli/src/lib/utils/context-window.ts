@@ -1,4 +1,4 @@
-import type { ProviderSettings } from "@roo-code/types"
+import { getModelId, type ProviderSettings } from "@roo-code/types"
 
 import type { RouterModels } from "@/ui/store.js"
 
@@ -17,7 +17,7 @@ export function getContextWindow(routerModels: RouterModels | null, apiConfigura
 	}
 
 	const provider = apiConfiguration.apiProvider
-	const modelId = getModelIdForProvider(apiConfiguration)
+	const modelId = getModelId(apiConfiguration)
 
 	if (!provider || !modelId) {
 		return DEFAULT_CONTEXT_WINDOW
@@ -27,35 +27,6 @@ export function getContextWindow(routerModels: RouterModels | null, apiConfigura
 	const modelInfo = providerModels?.[modelId]
 
 	return modelInfo?.contextWindow ?? DEFAULT_CONTEXT_WINDOW
-}
-
-/**
- * Gets the model ID from the API configuration based on the provider type.
- *
- * Different providers store their model ID in different fields of ProviderSettings.
- */
-function getModelIdForProvider(config: ProviderSettings): string | undefined {
-	switch (config.apiProvider) {
-		case "openrouter":
-			return config.openRouterModelId
-		case "ollama":
-			return config.ollamaModelId
-		case "lmstudio":
-			return config.lmStudioModelId
-		case "openai":
-			return config.openAiModelId
-		case "requesty":
-			return config.requestyModelId
-		case "unbound":
-			return config.unboundModelId
-		case "litellm":
-			return config.litellmModelId
-		case "vercel-ai-gateway":
-			return config.vercelAiGatewayModelId
-		default:
-			// For anthropic, bedrock, vertex, gemini, xai, etc.
-			return config.apiModelId
-	}
 }
 
 export { DEFAULT_CONTEXT_WINDOW }

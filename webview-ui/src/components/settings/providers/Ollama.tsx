@@ -2,7 +2,14 @@ import { useState, useCallback, useMemo, useEffect, useRef } from "react"
 import { VSCodeTextField } from "@vscode/webview-ui-toolkit/react"
 import { Checkbox } from "vscrui"
 
-import { type ProviderSettings, type ExtensionMessage, type ModelRecord, ollamaDefaultModelInfo } from "@roo-code/types"
+import {
+	type ProviderSettings,
+	type ExtensionMessage,
+	type ModelRecord,
+	ollamaDefaultModelInfo,
+	OllamaModelsMessageType,
+	providerIdentifiers,
+} from "@roo-code/types"
 
 import { useAppTranslation } from "@src/i18n/TranslationContext"
 import { useRouterModels } from "@src/components/ui/hooks/useRouterModels"
@@ -18,14 +25,21 @@ type OllamaProps = {
 	setApiConfigurationField: (field: keyof ProviderSettings, value: ProviderSettings[keyof ProviderSettings]) => void
 }
 
+enum RefreshStatus {
+	Idle = "idle",
+	Loading = "loading",
+	Success = "success",
+	Error = "error",
+}
+
 export const Ollama = ({ apiConfiguration, setApiConfigurationField }: OllamaProps) => {
 	const { t } = useAppTranslation()
 
 	const [ollamaModels, setOllamaModels] = useState<ModelRecord>({})
-	const [refreshStatus, setRefreshStatus] = useState<"idle" | "loading" | "success" | "error">("idle")
+	const [refreshStatus, setRefreshStatus] = useState(RefreshStatus.Idle)
 	const [refreshError, setRefreshError] = useState<string | undefined>()
 	const refreshStatusRef = useRef(refreshStatus)
-	const routerModels = useRouterModels()
+	const routerModels = useRouterModels({ provider: providerIdentifiers.ollama })
 
 	const handleInputChange = useCallback(
 		<K extends keyof ProviderSettings, E>(
@@ -42,13 +56,13 @@ export const Ollama = ({ apiConfiguration, setApiConfigurationField }: OllamaPro
 		const handleMessage = (event: MessageEvent) => {
 			const message: ExtensionMessage = event.data
 
-			if (message.type === "ollamaModels") {
+			if (message.type === OllamaModelsMessageType.ollamaModels) {
 				if (!message.error) {
 					setOllamaModels(message.ollamaModels ?? {})
 				}
 
-				if (refreshStatusRef.current === "loading") {
-					const nextStatus = message.error ? "error" : "success"
+				if (refreshStatusRef.current === RefreshStatus.Loading) {
+					const nextStatus = message.error ? RefreshStatus.Error : RefreshStatus.Success
 					refreshStatusRef.current = nextStatus
 					setRefreshStatus(nextStatus)
 					setRefreshError(message.error)
@@ -63,27 +77,27 @@ export const Ollama = ({ apiConfiguration, setApiConfigurationField }: OllamaPro
 	}, [])
 
 	const handleRefreshModels = useCallback(() => {
-		refreshStatusRef.current = "loading"
-		setRefreshStatus("loading")
+		refreshStatusRef.current = RefreshStatus.Loading
+		setRefreshStatus(RefreshStatus.Loading)
 		setRefreshError(undefined)
 		vscode.postMessage({
-			type: "requestOllamaModels",
+			type: OllamaModelsMessageType.requestOllamaModels,
 			values: {
-				baseUrl: apiConfiguration?.ollamaBaseUrl,
-				apiKey: apiConfiguration?.ollamaApiKey,
+				baseUrl: apiConfiguration.ollamaBaseUrl,
+				apiKey: apiConfiguration.ollamaApiKey,
 			},
 		})
-	}, [apiConfiguration?.ollamaBaseUrl, apiConfiguration?.ollamaApiKey])
+	}, [apiConfiguration.ollamaBaseUrl, apiConfiguration.ollamaApiKey])
 
 	// Refresh models on mount
 	useEffect(() => {
 		// Request fresh models - the handler now flushes cache automatically
-		vscode.postMessage({ type: "requestOllamaModels" })
+		vscode.postMessage({ type: OllamaModelsMessageType.requestOllamaModels })
 	}, [])
 
 	// Check if the selected model exists in the fetched models
 	const modelNotAvailableError = useMemo(() => {
-		const selectedModel = apiConfiguration?.ollamaModelId
+		const selectedModel = apiConfiguration.ollamaModelId
 		if (!selectedModel) return undefined
 
 		// Check if model exists in local ollama models
@@ -102,21 +116,21 @@ export const Ollama = ({ apiConfiguration, setApiConfigurationField }: OllamaPro
 
 		// If neither source has loaded yet, don't show warning
 		return undefined
-	}, [apiConfiguration?.ollamaModelId, routerModels.data, ollamaModels, t])
+	}, [apiConfiguration.ollamaModelId, routerModels.data, ollamaModels, t])
 
 	return (
 		<>
 			<VSCodeTextField
-				value={apiConfiguration?.ollamaBaseUrl || ""}
+				value={apiConfiguration.ollamaBaseUrl || ""}
 				type="url"
 				onInput={handleInputChange("ollamaBaseUrl")}
 				placeholder={t("settings:defaults.ollamaUrl")}
 				className="w-full">
 				<label className="block font-medium mb-1">{t("settings:providers.ollama.baseUrl")}</label>
 			</VSCodeTextField>
-			{apiConfiguration?.ollamaBaseUrl && (
+			{apiConfiguration.ollamaBaseUrl && (
 				<VSCodeTextField
-					value={apiConfiguration?.ollamaApiKey || ""}
+					value={apiConfiguration.ollamaApiKey || ""}
 					type="password"
 					onInput={handleInputChange("ollamaApiKey")}
 					placeholder={t("settings:placeholders.apiKey")}
@@ -130,10 +144,10 @@ export const Ollama = ({ apiConfiguration, setApiConfigurationField }: OllamaPro
 			<Button
 				variant="outline"
 				onClick={handleRefreshModels}
-				disabled={refreshStatus === "loading"}
+				disabled={refreshStatus === RefreshStatus.Loading}
 				className="w-full">
 				<div className="flex items-center gap-2">
-					{refreshStatus === "loading" ? (
+					{refreshStatus === RefreshStatus.Loading ? (
 						<span className="codicon codicon-loading codicon-modifier-spin" />
 					) : (
 						<span className="codicon codicon-refresh" />
@@ -141,15 +155,15 @@ export const Ollama = ({ apiConfiguration, setApiConfigurationField }: OllamaPro
 					{t("settings:providers.refreshModels.label")}
 				</div>
 			</Button>
-			{refreshStatus === "loading" && (
+			{refreshStatus === RefreshStatus.Loading && (
 				<div className="text-sm text-vscode-descriptionForeground">
 					{t("settings:providers.refreshModels.loading")}
 				</div>
 			)}
-			{refreshStatus === "success" && (
+			{refreshStatus === RefreshStatus.Success && (
 				<div className="text-sm text-vscode-foreground">{t("settings:providers.refreshModels.success")}</div>
 			)}
-			{refreshStatus === "error" && (
+			{refreshStatus === RefreshStatus.Error && (
 				<div className="text-sm text-vscode-errorForeground">
 					{refreshError || t("settings:providers.refreshModels.error")}
 				</div>
@@ -166,7 +180,7 @@ export const Ollama = ({ apiConfiguration, setApiConfigurationField }: OllamaPro
 				hidePricing
 			/>
 			<VSCodeTextField
-				value={apiConfiguration?.ollamaNumCtx?.toString() || ""}
+				value={apiConfiguration.ollamaNumCtx?.toString() || ""}
 				onInput={(e) => {
 					const value = (e.target as HTMLInputElement)?.value
 					if (value === "") {

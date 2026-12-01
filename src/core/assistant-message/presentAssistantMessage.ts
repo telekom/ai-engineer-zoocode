@@ -1,15 +1,19 @@
+import { markToolRejected } from "../task/toolExecutionContext"
+import { DispatchState, transitionDispatch } from "../task/dispatchState"
 import { serializeError } from "serialize-error"
 import { Anthropic } from "@anthropic-ai/sdk"
 
 import type { ToolName, ClineAsk, ToolProgressStatus } from "@roo-code/types"
-import { ConsecutiveMistakeError, TelemetryEventName } from "@roo-code/types"
+import { TelemetryEventName } from "@roo-code/types"
 import { TelemetryService } from "@roo-code/telemetry"
 import { customToolRegistry } from "@roo-code/core"
 
 import { t } from "../../i18n"
 
 import { defaultModeSlug, getModeBySlug } from "../../shared/modes"
-import type { ToolParamName, ToolResponse, ToolUse, McpToolUse } from "../../shared/tools"
+import type { AutoApprovalContext, ToolResponse, ToolUse, McpToolUse } from "../../shared/tools"
+
+import { buildAutoDenyReason } from "../auto-approval"
 
 import { AskIgnoredError } from "../task/AskIgnoredError"
 import { Task } from "../task/Task"
@@ -36,10 +40,36 @@ import { skillTool } from "../tools/SkillTool"
 import { generateImageTool } from "../tools/GenerateImageTool"
 import { applyDiffTool as applyDiffToolClass } from "../tools/ApplyDiffTool"
 import { isValidToolName, validateToolUse } from "../tools/validateToolUse"
+import { buildToolRequirements, type RequestPolicySnapshot } from "../prompts/tools/effective-tool-policy"
 import { codebaseSearchTool } from "../tools/CodebaseSearchTool"
 
 import { formatResponse } from "../prompts/responses"
 import { sanitizeToolUseId } from "../../utils/tool-id"
+
+/**
+ * Maps a raw, potentially model-controlled tool name to a safe analytics key.
+ * Never returns the raw name unless it is a known static tool, so an
+ * arbitrary model-supplied string can never become a `toolsUsed` property key.
+ */
+export function toTelemetryToolName(
+	toolName: string,
+	isCustomTool: boolean,
+	experiments?: Record<string, boolean>,
+): ToolName {
+	if (isCustomTool) {
+		return "custom_tool"
+	}
+
+	if (toolName.startsWith("mcp_")) {
+		return "use_mcp_tool"
+	}
+
+	if (isValidToolName(toolName, experiments)) {
+		return toolName
+	}
+
+	return "invalid_tool_call"
+}
 
 /**
  * Processes and presents assistant message content to the user interface.
@@ -58,18 +88,50 @@ import { sanitizeToolUseId } from "../../utils/tool-id"
  * as it becomes available.
  */
 
-export async function presentAssistantMessage(cline: Task) {
+export async function presentAssistantMessage(cline: Task, policySnapshot: RequestPolicySnapshot) {
 	if (cline.abort) {
 		return
 	}
 
-	if (cline.presentAssistantMessageLocked) {
-		cline.presentAssistantMessageHasPendingUpdates = true
+	// Tool policy is frozen at request build; re-reading live settings here
+	// would let a mid-request settings edit contradict this request's prompt.
+	// The message must not end in "aborted" — the fire-and-forget wrapper
+	// suppresses only that suffix, so a missing snapshot logs as a real failure.
+	if (!policySnapshot) {
+		throw new Error(
+			`[presentAssistantMessage] task ${cline.taskId}.${cline.instanceId} missing request policy snapshot`,
+		)
+	}
+
+	if (cline.dispatchState !== DispatchState.IDLE) {
+		cline.pendingWork = { mode: "serial" }
 		return
 	}
 
-	cline.presentAssistantMessageLocked = true
-	cline.presentAssistantMessageHasPendingUpdates = false
+	cline.dispatchState = transitionDispatch(cline.dispatchState, DispatchState.SERIAL)
+	try {
+		// Drain updates queued while the lock was held, including one that
+		// arrives after the helper's final check but before this continuation.
+		// The last pending check and the release below run in the same
+		// synchronous step, so no update can be stranded behind the lock.
+		do {
+			await presentAssistantMessageBlock(cline, policySnapshot)
+		} while (!cline.abort && cline.pendingWork)
+	} finally {
+		// Tool handlers and provider-state reads can reject. Never strand the
+		// task behind a dispatch lock after the presenter has unwound.
+		cline.dispatchState = DispatchState.IDLE
+	}
+}
+
+async function presentAssistantMessageBlock(cline: Task, policySnapshot: RequestPolicySnapshot): Promise<void> {
+	if (cline.abort) {
+		return
+	}
+
+	// Each internal pass consumes the pending update. New updates arriving
+	// during an awaited operation can request another pass.
+	cline.pendingWork = null
 
 	if (cline.currentStreamingContentIndex >= cline.assistantMessageContent.length) {
 		// This may happen if the last content block was completed before
@@ -80,7 +142,6 @@ export async function presentAssistantMessage(cline: Task) {
 			cline.userMessageContentReady = true
 		}
 
-		cline.presentAssistantMessageLocked = false
 		return
 	}
 
@@ -97,7 +158,6 @@ export async function presentAssistantMessage(cline: Task) {
 			`Block content:`,
 			JSON.stringify(cline.assistantMessageContent[cline.currentStreamingContentIndex], null, 2),
 		)
-		cline.presentAssistantMessageLocked = false
 		return
 	}
 
@@ -129,11 +189,14 @@ export async function presentAssistantMessage(cline: Task) {
 			// Track if we've already pushed a tool result
 			let hasToolResult = false
 			const toolCallId = mcpBlock.id
+			if (toolCallId && !cline.activeToolContexts.has(toolCallId)) {
+				cline.activeToolContexts.set(toolCallId, { toolCallId, didReject: false })
+			}
 
 			// Store approval feedback to merge into tool result (GitHub #10465)
 			let approvalFeedback: { text: string; images?: string[] } | undefined
 
-			const pushToolResult = (content: ToolResponse, feedbackImages?: string[]) => {
+			const pushToolResult = (content: ToolResponse, _feedbackImages?: string[]) => {
 				if (hasToolResult) {
 					console.warn(
 						`[presentAssistantMessage] Skipping duplicate tool_result for mcp_tool_use: ${toolCallId}`,
@@ -181,30 +244,52 @@ export async function presentAssistantMessage(cline: Task) {
 				hasToolResult = true
 			}
 
-			const toolDescription = () => `[mcp_tool: ${mcpBlock.serverName}/${mcpBlock.toolName}]`
-
 			const askApproval = async (
 				type: ClineAsk,
 				partialMessage?: string,
 				progressStatus?: ToolProgressStatus,
 				isProtected?: boolean,
+				autoApprovalContext?: AutoApprovalContext,
 			) => {
-				const { response, text, images } = await cline.ask(
+				const { response, text, images, autoDenyDetail } = await cline.ask(
 					type,
 					partialMessage,
 					false,
 					progressStatus,
 					isProtected || false,
+					autoApprovalContext,
 				)
 
 				if (response !== "yesButtonClicked") {
+					// Automatic (policy) denial: scoped to this tool call, so no
+					// `didRejectTool` (remaining tool calls in the turn proceed)
+					// and no `user_feedback` say (the reason is system-generated).
+					if (autoDenyDetail) {
+						// `guard_unavailable` marks a guard-state inconsistency, not a
+						// policy denial: the command never ran and a re-issue re-reads
+						// the guard setting, so the payload must stay a retryable error
+						// instead of carrying policy-denial advice.
+						if (autoDenyDetail.kind === "guard_unavailable") {
+							pushToolResult(formatResponse.toolError(buildAutoDenyReason(autoDenyDetail)))
+						} else {
+							pushToolResult(
+								formatResponse.toolAutoDenied({
+									reason: buildAutoDenyReason(autoDenyDetail),
+									offendingCommand: autoDenyDetail.command,
+									ruleId: autoDenyDetail.dcgRuleId,
+								}),
+							)
+						}
+						return false
+					}
+
 					if (text) {
 						await cline.say("user_feedback", text, images)
 						pushToolResult(formatResponse.toolResult(formatResponse.toolDeniedWithFeedback(text), images))
 					} else {
 						pushToolResult(formatResponse.toolDenied())
 					}
-					cline.didRejectTool = true
+					markToolRejected(cline, toolCallId ?? "")
 					return false
 				}
 
@@ -231,11 +316,6 @@ export async function presentAssistantMessage(cline: Task) {
 					`Error ${action}:\n${error.message ?? JSON.stringify(serializeError(error), null, 2)}`,
 				)
 				pushToolResult(formatResponse.toolError(errorString))
-			}
-
-			if (!mcpBlock.partial) {
-				cline.recordToolUsage("use_mcp_tool") // Record as use_mcp_tool for analytics
-				TelemetryService.instance.captureToolUsage(cline.taskId, "use_mcp_tool")
 			}
 
 			// Resolve sanitized server name back to original server name
@@ -269,10 +349,78 @@ export async function presentAssistantMessage(cline: Task) {
 				},
 			}
 
+			// Consult the shared policy layer before executing — ONLY for complete
+			// (non-partial) blocks. Validating partial blocks would surface validation
+			// errors repeatedly during streaming, pushing multiple tool_results for the
+			// same tool_use_id and making the stream appear frozen.
+			if (!mcpBlock.partial) {
+				// Policy inputs come from the request's frozen snapshot, never from a
+				// live provider-state re-read mid-stream.
+				const { customModes, experiments: stateExperiments, disabledTools } = policySnapshot
+				// Read the task-local mode, not the shared provider mode.
+				// A delegated child task may run in a different mode than its parent.
+				const taskMode = await cline.getTaskMode()
+
+				// Resolve aliases in includedTools before validation
+				// e.g., "write_file" should resolve to "write_to_file"
+				const rawIncludedTools = policySnapshot.modelInfo?.includedTools
+				const { resolveToolAlias } = await import("../prompts/tools/filter-tools-for-mode")
+				const includedTools = rawIncludedTools?.map((tool) => resolveToolAlias(tool))
+
+				try {
+					// Validate under the canonical "use_mcp_tool" name: the requirements map
+					// is keyed by canonical/alias names, so the dynamic mcp_* name would never
+					// key-match a disabledTools or excludedTools entry naming use_mcp_tool.
+					// Build requirements through the shared policy module so every suppressed
+					// entry reaches the validator, which checks them before the
+					// always-available class. See `buildToolRequirements` in
+					// effective-tool-policy.ts.
+					const toolRequirements = buildToolRequirements(disabledTools, policySnapshot.modelInfo)
+
+					validateToolUse(
+						"use_mcp_tool",
+						taskMode,
+						customModes ?? [],
+						toolRequirements,
+						syntheticToolUse.params,
+						stateExperiments,
+						includedTools,
+					)
+				} catch (error) {
+					cline.consecutiveMistakeCount++
+					// For validation errors, send a tool_result with the error (required for
+					// native tool calling) but do NOT set didAlreadyUseTool = true — the tool
+					// was never executed, and interrupting the stream here would make the
+					// extension appear to hang.
+					const errorContent = formatResponse.toolError(error.message)
+					if (toolCallId) {
+						cline.pushToolResultToUserContent({
+							type: "tool_result",
+							tool_use_id: sanitizeToolUseId(toolCallId),
+							content: errorContent,
+							is_error: true,
+						})
+					}
+
+					// The validator's message names the canonical tool, never the
+					// model-controlled dynamic name, so this key is safe.
+					cline.recordToolError("use_mcp_tool", error.message)
+
+					break
+				}
+			}
+
 			await useMcpToolTool.handle(cline, syntheticToolUse, {
 				askApproval,
 				handleError,
 				pushToolResult,
+				toolCallId: toolCallId ?? "",
+				onValidated: mcpBlock.partial
+					? undefined
+					: () => {
+							cline.recordToolUsage("use_mcp_tool")
+							TelemetryService.instance.captureToolUsage(cline.taskId, "use_mcp_tool")
+						},
 			})
 			break
 		}
@@ -302,14 +450,10 @@ export async function presentAssistantMessage(cline: Task) {
 			if (!toolCallId) {
 				const errorMessage =
 					"Invalid tool call: missing tool_use.id. XML tool calls are no longer supported. Remove any XML tool markup (e.g. <read_file>...</read_file>) and use native tool calling instead."
-				// Record a tool error for visibility/telemetry. Use the reported tool name if present.
+				// Record a safe, static analytics key. Never key telemetry on the
+				// model-reported tool name, which is untrusted here.
 				try {
-					if (
-						typeof (cline as any).recordToolError === "function" &&
-						typeof (block as any).name === "string"
-					) {
-						;(cline as any).recordToolError((block as any).name as ToolName, errorMessage)
-					}
+					cline.recordToolError("invalid_tool_call", errorMessage)
 				} catch {
 					// Best-effort only
 				}
@@ -320,9 +464,12 @@ export async function presentAssistantMessage(cline: Task) {
 				break
 			}
 
-			// Fetch state early so it's available for toolDescription and validation
-			const state = await cline.providerRef.deref()?.getState()
-			const { mode, customModes, experiments: stateExperiments, disabledTools } = state ?? {}
+			// Policy inputs come from the request's frozen snapshot, never from a
+			// live provider-state re-read mid-stream.
+			const { customModes, experiments: stateExperiments, disabledTools } = policySnapshot
+			// Read the task-local mode, not the shared provider mode.
+			// A delegated child task may run in a different mode than its parent.
+			const taskMode = await cline.getTaskMode()
 
 			const toolDescription = (): string => {
 				switch (block.name) {
@@ -425,7 +572,7 @@ export async function presentAssistantMessage(cline: Task) {
 
 					cline.consecutiveMistakeCount++
 					try {
-						cline.recordToolError(block.name as ToolName, errorMessage)
+						cline.recordToolError(toTelemetryToolName(block.name, false, stateExperiments), errorMessage)
 					} catch {
 						// Best-effort only
 					}
@@ -441,6 +588,10 @@ export async function presentAssistantMessage(cline: Task) {
 
 					break
 				}
+			}
+
+			if (!cline.activeToolContexts.has(toolCallId)) {
+				cline.activeToolContexts.set(toolCallId, { toolCallId, didReject: false })
 			}
 
 			// Store approval feedback to merge into tool result (GitHub #10465)
@@ -496,33 +647,73 @@ export async function presentAssistantMessage(cline: Task) {
 				partialMessage?: string,
 				progressStatus?: ToolProgressStatus,
 				isProtected?: boolean,
+				autoApprovalContext?: AutoApprovalContext,
 			) => {
-				const { response, text, images } = await cline.ask(
+				const { response, text, images, queuedMessageId, autoDenyDetail } = await cline.ask(
 					type,
 					partialMessage,
 					false,
 					progressStatus,
 					isProtected || false,
+					autoApprovalContext,
 				)
 
 				if (response !== "yesButtonClicked") {
+					// Automatic (policy) denial: scoped to this tool call, so no
+					// `didRejectTool` (remaining tool calls in the turn proceed)
+					// and no `user_feedback` say (the reason is system-generated).
+					// Automatic denials never carry queued feedback — a queued
+					// message forces a real ask.
+					if (autoDenyDetail) {
+						// `guard_unavailable` marks a guard-state inconsistency, not a
+						// policy denial: the command never ran and a re-issue re-reads
+						// the guard setting, so the payload must stay a retryable error
+						// instead of carrying policy-denial advice.
+						if (autoDenyDetail.kind === "guard_unavailable") {
+							pushToolResult(formatResponse.toolError(buildAutoDenyReason(autoDenyDetail)))
+						} else {
+							pushToolResult(
+								formatResponse.toolAutoDenied({
+									reason: buildAutoDenyReason(autoDenyDetail),
+									offendingCommand: autoDenyDetail.command,
+									ruleId: autoDenyDetail.dcgRuleId,
+								}),
+							)
+						}
+						return false
+					}
+
 					// Handle both messageResponse and noButtonClicked with text.
-					if (text) {
-						await cline.say("user_feedback", text, images)
+					if (queuedMessageId) {
+						const persisted = await cline.persistQueuedFeedbackAndAcknowledge(queuedMessageId, text, images)
+						if (!persisted) {
+							throw new Error(`Failed to persist queued approval feedback ${queuedMessageId}`)
+						}
+					} else if (text || images?.length) {
+						await cline.say("user_feedback", text ?? "", images)
+					}
+					if (text || images?.length) {
 						pushToolResult(formatResponse.toolResult(formatResponse.toolDeniedWithFeedback(text), images))
 					} else {
 						pushToolResult(formatResponse.toolDenied())
 					}
-					cline.didRejectTool = true
+					markToolRejected(cline, toolCallId)
 					return false
 				}
 
 				// Store approval feedback to be merged into tool result (GitHub #10465)
 				// Don't push it as a separate tool_result here - that would create duplicates.
 				// The tool will call pushToolResult, which will merge the feedback into the actual result.
-				if (text) {
-					await cline.say("user_feedback", text, images)
-					approvalFeedback = { text, images }
+				if (queuedMessageId) {
+					const persisted = await cline.persistQueuedFeedbackAndAcknowledge(queuedMessageId, text, images)
+					if (!persisted) {
+						throw new Error(`Failed to persist queued approval feedback ${queuedMessageId}`)
+					}
+				} else if (text || images?.length) {
+					await cline.say("user_feedback", text ?? "", images)
+				}
+				if (text || images?.length) {
+					approvalFeedback = { text: text ?? "", images }
 				}
 
 				return true
@@ -553,50 +744,30 @@ export async function presentAssistantMessage(cline: Task) {
 				pushToolResult(formatResponse.toolError(errorString))
 			}
 
-			if (!block.partial) {
-				// Check if this is a custom tool - if so, record as "custom_tool" (like MCP tools)
-				const isCustomTool = stateExperiments?.customTools && customToolRegistry.has(block.name)
-				const recordName = isCustomTool ? "custom_tool" : block.name
-				cline.recordToolUsage(recordName)
-				TelemetryService.instance.captureToolUsage(cline.taskId, recordName)
-
-				// Track legacy format usage for read_file tool (for migration monitoring)
-				if (block.name === "read_file" && block.usedLegacyFormat) {
-					const modelInfo = cline.api.getModel()
-					TelemetryService.instance.captureEvent(TelemetryEventName.READ_FILE_LEGACY_FORMAT_USED, {
-						taskId: cline.taskId,
-						model: modelInfo?.id,
-					})
-				}
-			}
-
 			// Validate tool use before execution - ONLY for complete (non-partial) blocks.
 			// Validating partial blocks would cause validation errors to be thrown repeatedly
 			// during streaming, pushing multiple tool_results for the same tool_use_id and
 			// potentially causing the stream to appear frozen.
 			if (!block.partial) {
-				const modelInfo = cline.api.getModel()
 				// Resolve aliases in includedTools before validation
 				// e.g., "edit_file" should resolve to "apply_diff"
-				const rawIncludedTools = modelInfo?.info?.includedTools
+				const rawIncludedTools = policySnapshot.modelInfo?.includedTools
 				const { resolveToolAlias } = await import("../prompts/tools/filter-tools-for-mode")
 				const includedTools = rawIncludedTools?.map((tool) => resolveToolAlias(tool))
 
+				const isCustomTool = Boolean(stateExperiments?.customTools && customToolRegistry.has(block.name))
+
 				try {
-					const toolRequirements =
-						disabledTools?.reduce(
-							(acc: Record<string, boolean>, tool: string) => {
-								acc[tool] = false
-								const resolvedToolName = resolveToolAlias(tool)
-								acc[resolvedToolName] = false
-								return acc
-							},
-							{} as Record<string, boolean>,
-						) ?? {}
+					// Build requirements through the shared policy module so every entry that
+					// carries disabling weight — non-protocol disabled tools, and every excluded
+					// tool, protocol entries included on that leg — reaches the validator, which
+					// checks them before the always-available class. See
+					// `buildToolRequirements` in effective-tool-policy.ts.
+					const toolRequirements = buildToolRequirements(disabledTools, policySnapshot.modelInfo)
 
 					validateToolUse(
 						block.name as ToolName,
-						mode ?? defaultModeSlug,
+						taskMode,
 						customModes ?? [],
 						toolRequirements,
 						block.params,
@@ -619,7 +790,32 @@ export async function presentAssistantMessage(cline: Task) {
 						is_error: true,
 					})
 
+					// Record a safe failure key. Never key telemetry on the raw,
+					// model-controlled tool name.
+					cline.recordToolError(
+						toTelemetryToolName(block.name, isCustomTool, stateExperiments),
+						error.message,
+					)
+
 					break
+				}
+
+				// Validation passed: record exactly one attempt at this single
+				// central point. Individual tool handlers must not also record
+				// usage, or the attempt would be double-counted.
+				const recordName = toTelemetryToolName(block.name, isCustomTool, stateExperiments)
+				cline.recordToolUsage(recordName)
+				TelemetryService.instance.captureToolUsage(cline.taskId, recordName)
+
+				// Track legacy format usage for read_file tool (for migration monitoring).
+				// Model ids on telemetry events are non-policy labels: a live
+				// `getModel()` read is fine where nothing about this request's tool
+				// policy derives from the result.
+				if (block.name === "read_file" && block.usedLegacyFormat) {
+					TelemetryService.instance.captureEvent(TelemetryEventName.READ_FILE_LEGACY_FORMAT_USED, {
+						taskId: cline.taskId,
+						model: cline.api.getModel()?.id,
+					})
 				}
 			}
 
@@ -629,8 +825,17 @@ export async function presentAssistantMessage(cline: Task) {
 				// block directly.
 				const repetitionCheck = cline.toolRepetitionDetector.check(block)
 
-				// If execution is not allowed, notify user and break.
-				if (!repetitionCheck.allowExecution && repetitionCheck.askUser) {
+				// Soft block: do NOT involve the user. Return an error to the
+				// model asking it to justify repeating the call (or try a
+				// different approach). The detector keeps counting so continued
+				// repetition will eventually escalate to a hard block.
+				if (repetitionCheck.action === "soft_block") {
+					pushToolResult(formatResponse.toolError(repetitionCheck.message))
+					break
+				}
+
+				// Hard block: stop and ask the user for guidance.
+				if (repetitionCheck.action === "hard_block") {
 					// Handle repetition similar to mistake_limit_reached pattern.
 					const { response, text, images } = await cline.ask(
 						repetitionCheck.askUser.messageKey as ClineAsk,
@@ -651,18 +856,15 @@ export async function presentAssistantMessage(cline: Task) {
 						await cline.say("user_feedback", text, images)
 					}
 
-					// Track tool repetition in telemetry via PostHog exception tracking and event.
-					TelemetryService.instance.captureConsecutiveMistakeError(cline.taskId)
-					TelemetryService.instance.captureException(
-						new ConsecutiveMistakeError(
-							`Tool repetition limit reached for ${block.name}`,
-							cline.taskId,
-							cline.consecutiveMistakeCount,
-							cline.consecutiveMistakeLimit,
-							"tool_repetition",
-							cline.apiConfiguration.apiProvider,
-							cline.api.getModel().id,
-						),
+					// Track tool repetition in telemetry via a named event.
+					// The detector's hard limit is consecutiveMistakeLimit and it blocks when the
+					// identical-call count reaches it, so that count equals the limit here.
+					// consecutiveMistakeCount is unrelated and can be zero.
+					TelemetryService.instance.captureConsecutiveMistakeError(
+						cline.taskId,
+						"tool_repetition",
+						cline.consecutiveMistakeLimit,
+						cline.consecutiveMistakeLimit,
 					)
 
 					// Return tool result message about the repetition
@@ -682,6 +884,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "update_todo_list":
@@ -689,6 +892,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "apply_diff":
@@ -697,6 +901,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "edit":
@@ -706,6 +911,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "search_replace":
@@ -714,6 +920,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "edit_file":
@@ -722,6 +929,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "apply_patch":
@@ -730,6 +938,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "read_file":
@@ -738,6 +947,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "list_files":
@@ -745,6 +955,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "codebase_search":
@@ -752,6 +963,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "search_files":
@@ -759,6 +971,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "execute_command":
@@ -766,6 +979,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "read_command_output":
@@ -773,6 +987,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "use_mcp_tool":
@@ -780,6 +995,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "access_mcp_resource":
@@ -787,6 +1003,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "ask_followup_question":
@@ -794,6 +1011,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "switch_mode":
@@ -801,6 +1019,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "new_task":
@@ -809,7 +1028,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
-						toolCallId: block.id,
+						toolCallId,
 					})
 					break
 				case "attempt_completion": {
@@ -819,6 +1038,7 @@ export async function presentAssistantMessage(cline: Task) {
 						pushToolResult,
 						askFinishSubTaskApproval,
 						toolDescription,
+						toolCallId,
 					}
 					await attemptCompletionTool.handle(
 						cline,
@@ -832,6 +1052,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "skill":
@@ -839,6 +1060,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				case "generate_image":
@@ -847,6 +1069,7 @@ export async function presentAssistantMessage(cline: Task) {
 						askApproval,
 						handleError,
 						pushToolResult,
+						toolCallId,
 					})
 					break
 				default: {
@@ -880,7 +1103,7 @@ export async function presentAssistantMessage(cline: Task) {
 							}
 
 							const result = await customTool.execute(customToolArgs, {
-								mode: mode ?? defaultModeSlug,
+								mode: taskMode,
 								task: cline,
 							})
 
@@ -903,7 +1126,7 @@ export async function presentAssistantMessage(cline: Task) {
 					// Not a custom tool - handle as unknown tool error
 					const errorMessage = `Unknown tool "${block.name}". This tool does not exist. Please use one of the available tools.`
 					cline.consecutiveMistakeCount++
-					cline.recordToolError(block.name as ToolName, errorMessage)
+					cline.recordToolError("invalid_tool_call", errorMessage)
 					await cline.say("error", t("tools:unknownToolError", { toolName: block.name }))
 					// Push tool_result directly WITHOUT setting didAlreadyUseTool
 					// This prevents the stream from being interrupted with "Response interrupted by tool use result"
@@ -920,17 +1143,6 @@ export async function presentAssistantMessage(cline: Task) {
 			break
 		}
 	}
-
-	// Seeing out of bounds is fine, it means that the next too call is being
-	// built up and ready to add to assistantMessageContent to present.
-	// When you see the UI inactive during this, it means that a tool is
-	// breaking without presenting any UI. For example the write_to_file tool
-	// was breaking when relpath was undefined, and for invalid relpath it never
-	// presented UI.
-	// This needs to be placed here, if not then calling
-	// cline.presentAssistantMessage below would fail (sometimes) since it's
-	// locked.
-	cline.presentAssistantMessageLocked = false
 
 	// NOTE: When tool is rejected, iterator stream is interrupted and it waits
 	// for `userMessageContentReady` to be true. Future calls to present will
@@ -959,7 +1171,7 @@ export async function presentAssistantMessage(cline: Task) {
 		if (cline.currentStreamingContentIndex < cline.assistantMessageContent.length) {
 			// There are already more content blocks to stream, so we'll call
 			// this function ourselves.
-			return presentAssistantMessage(cline)
+			return await presentAssistantMessageBlock(cline, policySnapshot)
 		} else {
 			// CRITICAL FIX: If we're out of bounds and the stream is complete, set userMessageContentReady
 			// This handles the case where assistantMessageContent is empty or becomes empty after processing
@@ -969,10 +1181,10 @@ export async function presentAssistantMessage(cline: Task) {
 		}
 	}
 
-	// Block is partial, but the read stream may have finished.
-	if (cline.presentAssistantMessageHasPendingUpdates) {
-		return presentAssistantMessage(cline)
-	}
+	// Pending updates are drained by presentAssistantMessage, which owns the
+	// lock and checks for them immediately before releasing it. The drain
+	// re-enters the block helper with this request's policy snapshot, so
+	// draining never re-reads live settings either.
 }
 
 /**

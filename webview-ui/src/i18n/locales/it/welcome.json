@@ -2,7 +2,7 @@
 	"landing": {
 		"greeting": "Benvenuto in Zoo Code!",
 		"introduction": "Con una gamma di Modalità integrate ed estensibili, Zoo Code ti permette di pianificare, architettare, codificare, debuggare e aumentare la tua produttività come mai prima d'ora.",
-		"getStarted": "Scegli il tuo provider"
+		"logoAlt": "Logo di Roo"
 	},
 	"providerSignup": {
 		"heading": "Scegli il tuo provider",
@@ -12,7 +12,9 @@
 	},
 	"telemetry": {
 		"helpImprove": "Aiuta a migliorare Zoo Code",
-		"helpImproveMessage": "Zoo Code raccoglie dati di errore e utilizzo per aiutarci a correggere i bug e migliorare l'estensione. Questa telemetria non raccoglie codice, prompt o informazioni personali. Puoi disabilitare questa funzione in <settingsLink>impostazioni</settingsLink>."
+		"helpImproveMessage": "Zoo Code raccoglie dati di errore e utilizzo, collegati a un identificatore di installazione, per aiutarci a correggere i bug e migliorare l'estensione. Questa telemetria non raccoglie il tuo codice o i tuoi prompt. Puoi disabilitare questa funzione in <settingsLink>impostazioni</settingsLink>.",
+		"accept": "Accetta",
+		"decline": "Rifiuta"
 	},
 	"importSettings": "Importa impostazioni"
 }

@@ -8,11 +8,11 @@ import * as fs from "fs/promises"
 import * as yaml from "yaml"
 import * as vscode from "vscode"
 
-import type { ModeConfig } from "@roo-code/types"
-
 import { fileExistsAtPath } from "../../../utils/fs"
 import { getWorkspacePath } from "../../../utils/path"
 import { GlobalFileNames } from "../../../shared/globalFileNames"
+import { clearAllMocks } from "../../../test-utils/reset"
+import { makeExtensionContext, makeUri } from "../../../test-utils/vscode"
 
 import { CustomModesManager } from "../CustomModesManager"
 
@@ -53,20 +53,11 @@ describe("CustomModesManager - Export/Import with Slug Changes", () => {
 
 	beforeEach(() => {
 		mockOnUpdate = vi.fn()
-		mockContext = {
-			globalState: {
-				get: vi.fn(),
-				update: vi.fn(),
-				keys: vi.fn(() => []),
-				setKeysForSync: vi.fn(),
-			},
-			globalStorageUri: {
-				fsPath: mockStoragePath,
-			},
-		} as unknown as vscode.ExtensionContext
+		mockContext = makeExtensionContext({ globalStorageUri: makeUri(mockStoragePath) })
+		mockContext.globalState.setKeysForSync = vi.fn()
 
 		// mockWorkspacePath is now defined at the top level
-		mockWorkspaceFolders = [{ uri: { fsPath: mockWorkspacePath } }]
+		mockWorkspaceFolders = [{ uri: makeUri(mockWorkspacePath) }]
 		;(vscode.workspace as any).workspaceFolders = mockWorkspaceFolders
 		;(vscode.workspace.onDidSaveTextDocument as Mock).mockReturnValue({ dispose: vi.fn() })
 		;(getWorkspacePath as Mock).mockReturnValue(mockWorkspacePath)
@@ -90,7 +81,7 @@ describe("CustomModesManager - Export/Import with Slug Changes", () => {
 	})
 
 	afterEach(() => {
-		vi.clearAllMocks()
+		clearAllMocks()
 	})
 
 	describe("Export Path Calculation", () => {
@@ -139,7 +130,7 @@ describe("CustomModesManager - Export/Import with Slug Changes", () => {
 
 			// Check that no path starts with rules-test-mode
 			rulesFiles.forEach((file: any) => {
-				expect(file.relativePath).not.toMatch(/^rules-test-mode[\/\\]/)
+				expect(file.relativePath).not.toMatch(/^rules-test-mode[/\\]/)
 			})
 
 			// Verify the actual paths are just the file names (without rules folder)

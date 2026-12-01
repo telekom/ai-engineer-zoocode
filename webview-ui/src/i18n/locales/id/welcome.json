@@ -2,7 +2,7 @@
 	"landing": {
 		"greeting": "Selamat datang di Zoo Code!",
 		"introduction": "Dengan berbagai Mode bawaan dan dapat diperluas, Zoo Code memungkinkan Anda merencanakan, merancang, coding, debug, dan meningkatkan produktivitas seperti yang belum pernah terjadi sebelumnya.",
-		"getStarted": "Pilih penyedia Anda"
+		"logoAlt": "Logo Roo"
 	},
 	"providerSignup": {
 		"heading": "Pilih penyedia Anda",
@@ -12,7 +12,9 @@
 	},
 	"telemetry": {
 		"helpImprove": "Bantu Tingkatkan Zoo Code",
-		"helpImproveMessage": "Zoo Code mengumpulkan data kesalahan dan penggunaan untuk membantu kami memperbaiki bug dan meningkatkan ekstensi. Telemetri ini tidak mengumpulkan kode, prompt, atau informasi pribadi. Anda dapat menonaktifkannya di <settingsLink>pengaturan</settingsLink>."
+		"helpImproveMessage": "Zoo Code mengumpulkan data kesalahan dan penggunaan, yang terkait dengan pengenal instalasi, untuk membantu kami memperbaiki bug dan meningkatkan ekstensi. Telemetri ini tidak mengumpulkan kode atau prompt Anda. Anda dapat menonaktifkannya di <settingsLink>pengaturan</settingsLink>.",
+		"accept": "Terima",
+		"decline": "Tolak"
 	},
 	"importSettings": "Impor Pengaturan"
 }

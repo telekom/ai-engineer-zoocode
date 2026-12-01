@@ -1,16 +1,24 @@
-import { render, screen } from "@testing-library/react"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { screen } from "@testing-library/react"
 
-import type { ProviderSettings, OrganizationAllowList } from "@roo-code/types"
+import { renderWithExtensionState } from "@/utils/test-utils"
+
+import { providerIdentifiers, type ProviderSettings, type OrganizationAllowList } from "@roo-code/types"
 
 import { useExtensionState } from "@src/context/ExtensionStateContext"
+import { useRouterModels } from "@src/components/ui/hooks/useRouterModels"
 import { useSelectedModel } from "@src/components/ui/hooks/useSelectedModel"
 
 import ApiOptions from "../ApiOptions"
 import { MODELS_BY_PROVIDER, PROVIDERS } from "../constants"
 
+type ProviderOption = {
+	value: string
+	label: string
+}
+
 // Mock the extension state context
 vi.mock("@src/context/ExtensionStateContext", () => ({
+	ExtensionStateContextProvider: ({ children }: any) => children,
 	useExtensionState: vi.fn(() => ({
 		organizationAllowList: undefined,
 		cloudIsAuthenticated: false,
@@ -33,16 +41,16 @@ vi.mock("@src/utils/vscode", () => ({
 
 // Mock the router models hook
 vi.mock("@src/components/ui/hooks/useRouterModels", () => ({
-	useRouterModels: () => ({
+	useRouterModels: vi.fn(() => ({
 		data: null,
 		refetch: vi.fn(),
-	}),
+	})),
 }))
 
 // Mock the selected model hook
 vi.mock("@src/components/ui/hooks/useSelectedModel", () => ({
 	useSelectedModel: vi.fn(() => ({
-		provider: "anthropic",
+		provider: providerIdentifiers.anthropic,
 		id: "claude-3-5-sonnet-20241022",
 		info: null,
 	})),
@@ -94,16 +102,10 @@ vi.mock("@src/components/ui", () => ({
 }))
 
 describe("ApiOptions Provider Filtering", () => {
-	const queryClient = new QueryClient({
-		defaultOptions: {
-			queries: { retry: false },
-		},
-	})
-
 	const defaultProps = {
 		uriScheme: "vscode",
 		apiConfiguration: {
-			apiProvider: "anthropic",
+			apiProvider: providerIdentifiers.anthropic,
 			apiKey: "test-key",
 		} as ProviderSettings,
 		setApiConfigurationField: vi.fn(),
@@ -113,12 +115,77 @@ describe("ApiOptions Provider Filtering", () => {
 	}
 
 	const renderWithProviders = (props = defaultProps) => {
-		return render(
-			<QueryClientProvider client={queryClient}>
-				<ApiOptions {...props} />
-			</QueryClientProvider>,
-		)
+		return renderWithExtensionState(<ApiOptions {...props} />)
 	}
+
+	const getProviderOptions = (): ProviderOption[] => {
+		const selectElement = screen.getByTestId("provider-select")
+		return JSON.parse(selectElement.getAttribute("data-options") || "[]") as ProviderOption[]
+	}
+
+	beforeEach(() => {
+		vi.clearAllMocks()
+		vi.mocked(useSelectedModel).mockReturnValue({
+			provider: providerIdentifiers.anthropic,
+			id: "claude-3-5-sonnet-20241022",
+			info: undefined,
+			isLoading: false,
+			isError: false,
+		})
+	})
+
+	it("does not request router models for a static provider", () => {
+		renderWithProviders()
+
+		expect(useRouterModels).toHaveBeenCalledWith({ enabled: false, provider: undefined })
+	})
+
+	it("shows GitHub Copilot in the provider dropdown", () => {
+		vi.mocked(useExtensionState).mockReturnValue({
+			...useExtensionState(),
+			organizationAllowList: { allowAll: true, providers: {} },
+		})
+		renderWithProviders()
+		expect(screen.getByTestId(`option-${providerIdentifiers.githubCopilot}`)).toHaveTextContent("GitHub Copilot")
+	})
+
+	it("requests router models only for the selected dynamic provider", () => {
+		vi.mocked(useSelectedModel).mockReturnValue({
+			provider: providerIdentifiers.kenari,
+			id: "glm-5-2",
+			info: undefined,
+			isLoading: false,
+			isError: false,
+		})
+
+		renderWithProviders({
+			...defaultProps,
+			apiConfiguration: { apiProvider: providerIdentifiers.kenari } as ProviderSettings,
+		})
+
+		expect(useRouterModels).toHaveBeenCalledWith({ enabled: true, provider: providerIdentifiers.kenari })
+	})
+
+	it.each([providerIdentifiers.ollama, providerIdentifiers.lmstudio])(
+		"does not make an aggregate router request for local provider %s",
+		(provider) => {
+			vi.mocked(useSelectedModel).mockReturnValue({
+				provider,
+				id: "local-model",
+				info: undefined,
+				isLoading: false,
+				isError: false,
+			})
+
+			renderWithProviders({
+				...defaultProps,
+				apiConfiguration: { apiProvider: provider } as ProviderSettings,
+			})
+
+			expect(useRouterModels).toHaveBeenCalledWith({ provider })
+			expect(useRouterModels).not.toHaveBeenCalledWith()
+		},
+	)
 
 	it("should show all providers when no organization allow list is provided", () => {
 		renderWithProviders()
@@ -131,6 +198,64 @@ describe("ApiOptions Provider Filtering", () => {
 		expect(providerValues).toContain("anthropic") // static provider
 		expect(providerValues).toContain("openrouter") // dynamic provider
 		expect(providerValues).toContain("ollama") // dynamic provider
+	})
+
+	it("pins Zoo Gateway first while preserving alphabetical order for the remaining providers", () => {
+		renderWithProviders()
+
+		const options = getProviderOptions()
+		const remainingLabels = options.slice(1).map(({ label }) => label)
+
+		expect(options[0]?.value).toBe(providerIdentifiers.zooGateway)
+		expect(remainingLabels).toEqual([...remainingLabels].sort((a, b) => a.localeCompare(b)))
+	})
+
+	it("pins Zoo Gateway first and OpenRouter second in the welcome view", () => {
+		renderWithProviders({ ...defaultProps, fromWelcomeView: true })
+
+		const providerValues = getProviderOptions().map(({ value }) => value)
+
+		expect(providerValues.slice(0, 2)).toEqual([providerIdentifiers.zooGateway, providerIdentifiers.openrouter])
+	})
+
+	it("does not reintroduce Zoo Gateway when an organization allow list excludes it", () => {
+		vi.mocked(useExtensionState).mockReturnValueOnce({
+			...useExtensionState(),
+			organizationAllowList: {
+				allowAll: false,
+				providers: {
+					[providerIdentifiers.anthropic]: { allowAll: true },
+					[providerIdentifiers.openrouter]: { allowAll: true },
+				},
+			},
+		})
+
+		renderWithProviders()
+
+		expect(getProviderOptions().map(({ value }) => value)).toEqual([
+			providerIdentifiers.anthropic,
+			providerIdentifiers.openrouter,
+		])
+	})
+
+	it("keeps Zoo Gateway first when an organization allow list includes it", () => {
+		vi.mocked(useExtensionState).mockReturnValueOnce({
+			...useExtensionState(),
+			organizationAllowList: {
+				allowAll: false,
+				providers: {
+					[providerIdentifiers.anthropic]: { allowAll: true },
+					[providerIdentifiers.zooGateway]: { allowAll: true },
+				},
+			},
+		})
+
+		renderWithProviders()
+
+		expect(getProviderOptions().map(({ value }) => value)).toEqual([
+			providerIdentifiers.zooGateway,
+			providerIdentifiers.anthropic,
+		])
 	})
 
 	it("should hide static providers with empty models", () => {
