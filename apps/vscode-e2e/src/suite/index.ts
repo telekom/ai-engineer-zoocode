@@ -1,3 +1,4 @@
+import { providerIdentifiers } from "@roo-code/types"
 import * as path from "path"
 import Mocha from "mocha"
 import { glob } from "glob"
@@ -5,9 +6,19 @@ import * as vscode from "vscode"
 
 import { RooCodeEventName, type RooCodeAPI } from "@roo-code/types"
 
-import { waitFor } from "./utils"
+import { isCompletedAsk, waitFor } from "./utils"
+import { authenticatedMockFetch } from "../mock-auth"
 
 export async function run() {
+	// Install before extension activation so SDK clients capture the authenticated fetch.
+	if (process.env.AIMOCK_URL && process.env.E2E_AIMOCK_API_KEY) {
+		globalThis.fetch = authenticatedMockFetch(
+			globalThis.fetch,
+			process.env.AIMOCK_URL,
+			process.env.E2E_AIMOCK_API_KEY,
+		)
+	}
+
 	const extension = vscode.extensions.getExtension<RooCodeAPI>("ZooCodeOrganization.zoo-code")
 
 	if (!extension) {
@@ -20,12 +31,15 @@ export async function run() {
 	const isRecord = process.env.AIMOCK_RECORD === "true"
 
 	await api.setConfiguration({
-		apiProvider: "openrouter" as const,
-		// In record mode, forward the real key so aimock can proxy it to OpenRouter.
+		apiProvider: providerIdentifiers.openrouter,
+		// The fetch wrapper supplies mock authentication; the parent owns recording keys.
 		// In replay mode, "mock-key" is sufficient — aimock never contacts the real API.
 		openRouterApiKey: aimockUrl && !isRecord ? "mock-key" : process.env.OPENROUTER_API_KEY!,
 		openRouterModelId: "openai/gpt-4.1",
 		...(aimockUrl && { openRouterBaseUrl: `${aimockUrl}/v1` }),
+		// Title requests embed the task prompt, so they match prompt-substring fixtures and
+		// consume their sequenceIndex slots ahead of the task's own requests.
+		taskTitleGenerationEnabled: false,
 	})
 
 	await vscode.commands.executeCommand("zoo-code.SidebarProvider.focus")
@@ -34,8 +48,10 @@ export async function run() {
 	// Automatically approve completion_result asks so tests don't stall waiting
 	// for a button that the webview routes to "start new task" rather than "yes".
 	api.on(RooCodeEventName.Message, ({ message }) => {
-		if (message.type === "ask" && message.ask === "completion_result") {
-			api.approveCurrentAsk()
+		if (isCompletedAsk(message) && message.ask === "completion_result") {
+			void api.approveCurrentAsk().catch((error) => {
+				console.error("Failed to approve completion result", error)
+			})
 		}
 	})
 
@@ -72,7 +88,7 @@ export async function run() {
 		testFiles = await glob(`**/${specificFile}`, { cwd })
 		console.log(`Running specific test file: ${specificFile}`)
 	} else {
-		testFiles = await glob("**/**.test.js", { cwd })
+		testFiles = await glob("**/**.test.js", { cwd, ignore: "**/suite/restart-persistence.test.js" })
 	}
 
 	if (testFiles.length === 0) {

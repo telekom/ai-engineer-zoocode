@@ -1,4 +1,6 @@
+import { markToolRejected } from "../task/toolExecutionContext"
 import fs from "fs/promises"
+import { constants as fsConstants } from "fs"
 import * as path from "path"
 import * as vscode from "vscode"
 
@@ -7,8 +9,11 @@ import delay from "delay"
 import { CommandExecutionStatus, DEFAULT_TERMINAL_OUTPUT_PREVIEW_SIZE, PersistedCommandOutput } from "@roo-code/types"
 import { TelemetryService } from "@roo-code/telemetry"
 
-import { Task } from "../task/Task"
+import { buildAutoDenyReason, checkAutoApproval } from "../auto-approval"
+import { BLANKET_DENY_AUTO_DENY_KINDS, isBlanketDenyEngaged, Task } from "../task/Task"
+import type { ClineProvider } from "../webview/ClineProvider"
 
+import type { DcgDecision } from "../../services/destructive-command-guard"
 import { ToolUse, ToolResponse } from "../../shared/tools"
 import { formatResponse } from "../prompts/responses"
 import { unescapeHtmlEntities } from "../../utils/text-normalization"
@@ -17,7 +22,6 @@ import {
 	ExitCodeDetails,
 	RooTerminalCallbacks,
 	RooTerminalProvider,
-	RooTerminalProcess,
 	ShellIntegrationError,
 	ShellIntegrationErrorDetails,
 } from "../../integrations/terminal/types"
@@ -35,15 +39,6 @@ export function canRetryShellIntegrationError(error: unknown): error is ShellInt
 	return error instanceof ShellIntegrationError && !error.commandSubmitted
 }
 
-/**
- * Grace period before a foreground command may trigger a `command_output` ask.
- * Short commands that emit output and exit within this window never prompt the
- * user; the ask only fires when the command is still running once the delay
- * elapses, so users can still interrupt or provide feedback on long-running
- * commands.
- */
-export const COMMAND_OUTPUT_ASK_DELAY_MS = 5_000
-
 export function getTerminalProviderForExecution(terminalShellIntegrationDisabled: boolean): {
 	terminalProvider: RooTerminalProvider
 	isCmdExeFallback: boolean
@@ -60,6 +55,22 @@ interface ExecuteCommandParams {
 	timeout?: number | null
 }
 
+export function formatDcgBlockedMessage(reason?: string, ruleId?: string): string {
+	if (reason && ruleId) {
+		return t("tools:executeCommand.destructiveCommandGuard.blockedWithReasonAndRule", { reason, ruleId })
+	}
+
+	if (reason) {
+		return t("tools:executeCommand.destructiveCommandGuard.blockedWithReason", { reason })
+	}
+
+	if (ruleId) {
+		return t("tools:executeCommand.destructiveCommandGuard.blockedWithRule", { ruleId })
+	}
+
+	return t("tools:executeCommand.destructiveCommandGuard.blocked")
+}
+
 export function resolveAgentTimeoutMs(timeoutSeconds: number | null | undefined): number {
 	const requestedAgentTimeout = typeof timeoutSeconds === "number" && timeoutSeconds > 0 ? timeoutSeconds * 1000 : 0
 
@@ -69,12 +80,42 @@ export function resolveAgentTimeoutMs(timeoutSeconds: number | null | undefined)
 	return process.env.ROO_CLI_RUNTIME === "1" ? 0 : requestedAgentTimeout
 }
 
+async function commandWorkingDirectoryError(workingDirectory: string): Promise<string | undefined> {
+	try {
+		const stats = await fs.stat(workingDirectory)
+		if (!stats.isDirectory()) {
+			return `Working directory '${workingDirectory}' is not a directory.`
+		}
+		// X_OK on a directory checks search permission, which spawning with it as cwd requires.
+		await fs.access(workingDirectory, fsConstants.X_OK)
+		return undefined
+	} catch (error) {
+		const code = error && typeof error === "object" && "code" in error ? error.code : undefined
+		if (code === "EACCES" || code === "EPERM") {
+			return `Working directory '${workingDirectory}' is not accessible (permission denied).`
+		}
+		if (code === "ENOENT") {
+			return `Working directory '${workingDirectory}' does not exist.`
+		}
+		if (code === "ENOTDIR") {
+			return `Working directory '${workingDirectory}' is not a directory.`
+		}
+		return `Unable to access working directory '${workingDirectory}': ${error instanceof Error ? error.message : String(error)}`
+	}
+}
+
+// Fire-and-forget: some call sites are synchronous terminal callbacks that cannot await,
+// and postMessageToWebview swallows its own errors, so void is enough.
+function postCommandExecutionStatus(provider: ClineProvider | undefined, status: CommandExecutionStatus): void {
+	void provider?.postMessageToWebview({ type: "commandExecutionStatus", text: JSON.stringify(status) })
+}
+
 export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 	readonly name = "execute_command" as const
 
 	async execute(params: ExecuteCommandParams, task: Task, callbacks: ToolCallbacks): Promise<void> {
 		const { command, cwd: customCwd, timeout: timeoutSeconds } = params
-		const { handleError, pushToolResult, askApproval } = callbacks
+		const { handleError, pushToolResult, askApproval, toolCallId } = callbacks
 
 		try {
 			if (!command) {
@@ -109,23 +150,160 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 					status: "error",
 					message: parseError.message,
 				}
-				provider?.postMessageToWebview({ type: "commandExecutionStatus", text: JSON.stringify(errorStatus) })
+				postCommandExecutionStatus(provider, errorStatus)
 				task.didToolFailInCurrentTurn = true
 				pushToolResult(formatResponse.toolError(parseError.message))
 				return
 			}
+			const provider = await task.providerRef.deref()
+			let dcgDecision: DcgDecision | undefined
+			if (provider?.contextProxy.getValue("destructiveCommandGuardEnabled") === true) {
+				const workingDirectory = customCwd
+					? path.isAbsolute(customCwd)
+						? customCwd
+						: path.resolve(task.cwd, customCwd)
+					: task.cwd
+				const workingDirectoryError = await commandWorkingDirectoryError(workingDirectory)
+				if (workingDirectoryError) {
+					task.didToolFailInCurrentTurn = true
+					pushToolResult(formatResponse.toolError(workingDirectoryError))
+					return
+				}
+				const { ensureDcgInstalled, runDcg } = await import("../../services/destructive-command-guard")
+				// Resolve through the managed installer on use so an extension update
+				// automatically installs the newly pinned and verified DCG version.
+				const binaryPath = await ensureDcgInstalled(provider.context.globalStorageUri.fsPath)
+				if (!binaryPath) {
+					throw new Error(t("common:errors.destructiveCommandGuard.unavailable"))
+				}
+				// Use the same validated directory as terminal execution. A missing cwd
+				// also surfaces as spawn ENOENT and can be mistaken for a missing binary.
+				// Infra failures (spawn/parse/timeout) reject here and surface as a
+				// retryable tool_error via the outer catch — never as a policy denial.
+				dcgDecision = await runDcg(binaryPath, canonicalCommand, workingDirectory)
+				if (dcgDecision.decision === "deny") {
+					await task.say("error", formatDcgBlockedMessage(dcgDecision.reason, dcgDecision.ruleId))
+				}
+			}
 
-			const didApprove = await askApproval("command", canonicalCommand)
+			// The blanket auto-deny setting only engages while command auto-approval
+			// is on. A DCG block keeps its protected user prompt unless the blanket
+			// setting is fully engaged, in which case it is auto-denied. This
+			// snapshot governs only how the ask is presented; after approval, the
+			// engagement, the command policy, and terminal behavior are re-derived
+			// from a fresh read (below), so a settings flip during a pending prompt
+			// takes effect — engaging blanket deny denies the command instead of
+			// executing it. A blanket off-flip landing between this snapshot and
+			// Task.ask's own re-read routes a DCG block to the normal prompt instead
+			// of the protected one; a user still decides either way, so the snapshot
+			// stays.
+			const providerState = await provider?.getState()
+			const blanketAutoDeny = isBlanketDenyEngaged(providerState)
+
+			// Outside blanket mode a DCG block is presented as the protected
+			// prompt. This flag governs prompt presentation only: protection is a
+			// property of the policy that produced the prompt, so the execute-time
+			// re-check re-derives it from the fresh state rather than reusing this
+			// value (below).
+			const isProtectedAsk = dcgDecision !== undefined && dcgDecision.decision === "deny" && !blanketAutoDeny
+
+			// DCG-approved commands are auto-approved by checkAutoApproval (from the
+			// passed verdict). A DCG block is either auto-denied with the guard's
+			// reason delivered to the model (blanket mode), or presented as Zoo's
+			// normal command prompt, with isProtected forcing the user to explicitly
+			// choose whether to execute it.
+			let didApprove: boolean
+			if (dcgDecision === undefined) {
+				didApprove = await askApproval("command", canonicalCommand)
+			} else if (dcgDecision.decision === "allow") {
+				didApprove = await askApproval("command", canonicalCommand, undefined, false, { dcgDecision })
+			} else if (blanketAutoDeny) {
+				didApprove = await askApproval("command", canonicalCommand, undefined, false, { dcgDecision })
+			} else {
+				didApprove = await askApproval("command", canonicalCommand, undefined, isProtectedAsk)
+			}
 
 			if (!didApprove) {
 				return
 			}
 
 			const executionId = task.lastMessageTs?.toString() ?? Date.now().toString()
-			const provider = await task.providerRef.deref()
-			const providerState = await provider?.getState()
+			// Re-read after approval so a settings flip while the approval prompt
+			// was pending is honored for terminal behavior and policy.
+			const freshState = await provider?.getState()
+			const { terminalShellIntegrationDisabled = true } = freshState ?? {}
 
-			const { terminalShellIntegrationDisabled = true } = providerState ?? {}
+			if (isBlanketDenyEngaged(freshState)) {
+				// Execute-time re-validate: the approval rode on the pre-ask
+				// snapshot, so a blanket-deny engagement that landed between the
+				// approval and this point would otherwise execute a command the
+				// fresh policy denies. Parity call with the drain-site re-check,
+				// forwarding the verdict already computed above — re-running the
+				// guard would respawn the process for no new information. A fresh
+				// policy that still approves executes normally. Protection is
+				// re-derived from the fresh state, not latched from the prompt:
+				// `isProtected` short-circuits the command policy to an ask before
+				// any denial is evaluated, so forwarding the ask-time flag would
+				// let a DCG block approved during the dwell execute even though
+				// the blanket setting is now on. Inside this branch blanket deny
+				// is engaged, so the protection rule (`DCG block && blanket off`)
+				// cannot hold under the current policy — the fresh derivation is
+				// `false`, and the blanket denial is evaluated. Routing keeps the
+				// ask-path distinction: `guard_unavailable` marks a guard-state
+				// inconsistency (retryable error, not a policy denial, and no
+				// latch); blanket kinds latch the turn so a queue message left by
+				// this denial cannot be consumed as approval by a later ask.
+				// Consulting the latch instead of the policy would deny commands
+				// whose own approval was legal, inverting approval semantics.
+				const recheck = await checkAutoApproval({
+					state: freshState,
+					cwd: task.cwd,
+					ask: "command",
+					text: canonicalCommand,
+					isProtected: false,
+					dcgDecision,
+				})
+				if (recheck.decision === "deny") {
+					const detail = recheck.autoDeny
+					// Fail closed: a deny without structured detail (permitted by the
+					// result type, produced by no command-policy branch today) must
+					// still block execution — it rides the retryable-error channel
+					// like `guard_unavailable` instead of falling through to the terminal.
+					if (!detail || detail.kind === "guard_unavailable") {
+						pushToolResult(
+							formatResponse.toolError(
+								detail
+									? buildAutoDenyReason(detail)
+									: `Command \`${canonicalCommand}\` was not executed: the command policy denied it without a reason. You may retry the same command.`,
+							),
+						)
+						return
+					}
+					if (BLANKET_DENY_AUTO_DENY_KINDS.has(detail.kind)) {
+						task.recordBlanketCommandDenial()
+					}
+					pushToolResult(
+						formatResponse.toolAutoDenied({
+							reason: buildAutoDenyReason(detail),
+							offendingCommand: detail.command,
+							ruleId: detail.dcgRuleId,
+						}),
+					)
+					return
+				} else if (recheck.decision !== "approve") {
+					// Fail closed on every non-approval, not just `deny`: with
+					// blanket engaged the command policy should never answer
+					// `ask`/`timeout` here, but the result union allows it, and an
+					// unexpected non-approval must not reach the terminal. Retry
+					// is safe — nothing ran and nothing latched.
+					pushToolResult(
+						formatResponse.toolError(
+							`Command \`${canonicalCommand}\` was not executed: the fresh command policy re-check returned "${recheck.decision}" instead of an approval. You may retry the same command.`,
+						),
+					)
+					return
+				}
+			}
 
 			// Get command execution timeout from VSCode configuration (in seconds)
 			const commandExecutionTimeoutSeconds = vscode.workspace
@@ -155,13 +333,14 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 				terminalShellIntegrationDisabled,
 				commandExecutionTimeout,
 				agentTimeout,
+				toolCallId,
 			}
 
 			try {
 				const [rejected, result] = await executeCommandInTerminal(task, options)
 
 				if (rejected) {
-					task.didRejectTool = true
+					markToolRejected(task, toolCallId)
 				}
 
 				pushToolResult(result)
@@ -172,7 +351,7 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 				if (canRetryShellIntegrationError(error)) {
 					// Silent retry via execa — shell startup race, command was not submitted.
 					const status: CommandExecutionStatus = { executionId, status: "fallback" }
-					provider?.postMessageToWebview({ type: "commandExecutionStatus", text: JSON.stringify(status) })
+					postCommandExecutionStatus(provider, status)
 
 					const [rejected, result] = await executeCommandInTerminal(task, {
 						...options,
@@ -180,7 +359,7 @@ export class ExecuteCommandTool extends BaseTool<"execute_command"> {
 					})
 
 					if (rejected) {
-						task.didRejectTool = true
+						markToolRejected(task, toolCallId)
 					}
 
 					pushToolResult(result)
@@ -218,6 +397,7 @@ export type ExecuteCommandOptions = {
 	terminalShellIntegrationDisabled?: boolean
 	commandExecutionTimeout?: number
 	agentTimeout?: number
+	toolCallId: string
 }
 
 export async function executeCommandInTerminal(
@@ -229,12 +409,12 @@ export async function executeCommandInTerminal(
 		terminalShellIntegrationDisabled = true,
 		commandExecutionTimeout = 0,
 		agentTimeout = 0,
+		toolCallId,
 	}: ExecuteCommandOptions,
 ): Promise<[boolean, ToolResponse]> {
 	// Convert milliseconds back to seconds for display purposes.
 	const commandExecutionTimeoutSeconds = commandExecutionTimeout / 1000
 	let workingDir: string
-
 	if (!customCwd) {
 		workingDir = task.cwd
 	} else if (path.isAbsolute(customCwd)) {
@@ -243,20 +423,17 @@ export async function executeCommandInTerminal(
 		workingDir = path.resolve(task.cwd, customCwd)
 	}
 
-	try {
-		await fs.access(workingDir)
-	} catch (error) {
-		return [false, `Working directory '${workingDir}' does not exist.`]
+	const workingDirectoryError = await commandWorkingDirectoryError(workingDir)
+	if (workingDirectoryError) {
+		return [false, workingDirectoryError]
 	}
 
-	let message: { text?: string; images?: string[] } | undefined
 	let runInBackground = false
 	let completed = false
 	let result: string = ""
 	let persistedResult: PersistedCommandOutput | undefined
 	let exitDetails: ExitCodeDetails | undefined
 	let shellIntegrationError: ShellIntegrationError | undefined
-	let hasAskedForCommandOutput = false
 
 	const { terminalProvider, isCmdExeFallback } = getTerminalProviderForExecution(terminalShellIntegrationDisabled)
 	const provider = await task.providerRef.deref()
@@ -265,7 +442,7 @@ export async function executeCommandInTerminal(
 	// panel immediately (same effect as the retry-fallback path).
 	if (isCmdExeFallback) {
 		const status: CommandExecutionStatus = { executionId, status: "fallback" }
-		provider?.postMessageToWebview({ type: "commandExecutionStatus", text: JSON.stringify(status) })
+		postCommandExecutionStatus(provider, status)
 	}
 
 	// Get global storage path for persisted output artifacts
@@ -349,60 +526,8 @@ export async function executeCommandInTerminal(
 		resolveOnCompleted = resolve
 	})
 
-	// Delay the `command_output` ask so short foreground commands that emit
-	// output and exit normally never prompt the user. The ask only fires if the
-	// command is still running once COMMAND_OUTPUT_ASK_DELAY_MS has elapsed
-	// since execution started, preserving the interrupt/feedback path for
-	// long-running commands. The anchor is re-based to onShellExecutionStarted
-	// (falling back to the pre-runCommand timestamp when that event never
-	// fires) so shell-integration startup on cold terminals does not consume
-	// the grace period.
-	let commandStartedAt = 0
-	let commandOutputAskTimer: NodeJS.Timeout | undefined
-
-	const askForCommandOutput = async (process: RooTerminalProcess): Promise<void> => {
-		if (runInBackground || hasAskedForCommandOutput || completed) {
-			return
-		}
-
-		// Mark that we've asked to prevent multiple concurrent asks
-		hasAskedForCommandOutput = true
-
-		try {
-			const { response, text, images } = await task.ask("command_output", "")
-			runInBackground = true
-
-			if (response === "messageResponse") {
-				message = { text, images }
-			}
-
-			// Any answer means the command should keep running in the background;
-			// continue the process so the tool resolves now instead of blocking
-			// until the command actually completes.
-			process.continue()
-		} catch (_error) {
-			// Silently handle ask errors (e.g., "Current ask promise was ignored")
-		}
-	}
-
-	const scheduleCommandOutputAsk = (process: RooTerminalProcess): void => {
-		if (runInBackground || hasAskedForCommandOutput || completed || commandOutputAskTimer) {
-			return
-		}
-
-		const remainingDelay = COMMAND_OUTPUT_ASK_DELAY_MS - (Date.now() - commandStartedAt)
-
-		commandOutputAskTimer = setTimeout(
-			() => {
-				commandOutputAskTimer = undefined
-				void askForCommandOutput(process)
-			},
-			Math.max(remainingDelay, 0),
-		)
-	}
-
 	const callbacks: RooTerminalCallbacks = {
-		onLine: async (lines: string, process: RooTerminalProcess) => {
+		onLine: async (lines: string) => {
 			accumulatedOutput += lines
 
 			// Trim accumulated output to prevent unbounded memory growth
@@ -417,22 +542,10 @@ export async function executeCommandInTerminal(
 			const compressedOutput = Terminal.compressTerminalOutput(accumulatedOutput)
 			latestCompressedOutput = compressedOutput
 			const status: CommandExecutionStatus = { executionId, status: "output", output: compressedOutput }
-			provider?.postMessageToWebview({ type: "commandExecutionStatus", text: JSON.stringify(status) })
+			postCommandExecutionStatus(provider, status)
 			schedulePartialCommandOutputUpdate()
-
-			scheduleCommandOutputAsk(process)
 		},
 		onCompleted: async (output: string | undefined) => {
-			clearTimeout(commandOutputAskTimer)
-			commandOutputAskTimer = undefined
-
-			// If an interactive command_output ask is still pending, supersede it
-			// so it resolves immediately instead of lingering until the next
-			// interactive message bumps lastMessageTs.
-			if (hasAskedForCommandOutput && !runInBackground) {
-				task.supersedePendingAsk()
-			}
-
 			clearTimeout(pendingCommandOutputEmitTimer)
 			pendingCommandOutputEmitTimer = undefined
 
@@ -466,25 +579,13 @@ export async function executeCommandInTerminal(
 					console.error("[ExecuteCommandTool] Failed to flush final command_output:", error)
 				})
 		},
-		onShellExecutionStarted: (pid: number | undefined, process: RooTerminalProcess) => {
+		onShellExecutionStarted: (pid: number | undefined) => {
 			const status: CommandExecutionStatus = { executionId, status: "started", pid, command }
-			provider?.postMessageToWebview({ type: "commandExecutionStatus", text: JSON.stringify(status) })
-
-			// Re-anchor the ask delay to actual execution start so the shell
-			// integration startup wait does not count against the grace period.
-			commandStartedAt = Date.now()
-
-			// Output should not precede this event, but if it did, reschedule
-			// the pending ask against the corrected anchor.
-			if (commandOutputAskTimer) {
-				clearTimeout(commandOutputAskTimer)
-				commandOutputAskTimer = undefined
-				scheduleCommandOutputAsk(process)
-			}
+			postCommandExecutionStatus(provider, status)
 		},
 		onShellExecutionComplete: (details: ExitCodeDetails) => {
 			const status: CommandExecutionStatus = { executionId, status: "exited", exitCode: details.exitCode }
-			provider?.postMessageToWebview({ type: "commandExecutionStatus", text: JSON.stringify(status) })
+			postCommandExecutionStatus(provider, status)
 			exitDetails = details
 		},
 	}
@@ -507,10 +608,8 @@ export async function executeCommandInTerminal(
 		workingDir = terminal.getCurrentWorkingDirectory()
 	}
 
-	// Fallback anchor for providers that never fire onShellExecutionStarted.
-	commandStartedAt = Date.now()
 	const process = terminal.runCommand(command, callbacks)
-	task.terminalProcess = process
+	task.terminalProcesses.set(toolCallId, process)
 
 	// Dual-timeout logic:
 	// - Agent timeout: transitions the command to background (continues running)
@@ -530,8 +629,6 @@ export async function executeCommandInTerminal(
 				new Promise<void>((resolve) => {
 					agentTimeoutId = setTimeout(() => {
 						runInBackground = true
-						clearTimeout(commandOutputAskTimer)
-						commandOutputAskTimer = undefined
 						process.continue()
 						task.supersedePendingAsk()
 						resolve()
@@ -546,7 +643,7 @@ export async function executeCommandInTerminal(
 				new Promise<void>((_, reject) => {
 					userTimeoutId = setTimeout(() => {
 						isUserTimedOut = true
-						task.terminalProcess?.abort()
+						process.abort()
 						reject(new Error(`Command execution timed out after ${commandExecutionTimeout}ms`))
 					}, commandExecutionTimeout)
 				}),
@@ -557,11 +654,9 @@ export async function executeCommandInTerminal(
 	} catch (error) {
 		if (isUserTimedOut) {
 			const status: CommandExecutionStatus = { executionId, status: "timeout" }
-			provider?.postMessageToWebview({ type: "commandExecutionStatus", text: JSON.stringify(status) })
+			postCommandExecutionStatus(provider, status)
 			await task.say("error", t("common:errors:command_timeout", { seconds: commandExecutionTimeoutSeconds }))
 			task.didToolFailInCurrentTurn = true
-			task.terminalProcess = undefined
-
 			return [
 				false,
 				`The command was terminated after exceeding a user-configured ${commandExecutionTimeoutSeconds}s timeout. Do not try to re-run the command.`,
@@ -571,9 +666,8 @@ export async function executeCommandInTerminal(
 	} finally {
 		clearTimeout(agentTimeoutId)
 		clearTimeout(userTimeoutId)
-		clearTimeout(commandOutputAskTimer)
 		clearTimeout(pendingCommandOutputEmitTimer)
-		task.terminalProcess = undefined
+		task.terminalProcesses.delete(toolCallId)
 	}
 
 	if (shellIntegrationError) {
@@ -596,22 +690,7 @@ export async function executeCommandInTerminal(
 		await onCompletedPromise
 	}
 
-	if (message) {
-		const { text, images } = message
-		await task.say("user_feedback", text, images)
-
-		return [
-			true,
-			formatResponse.toolResult(
-				[
-					`Command is still running in terminal from '${terminal.getCurrentWorkingDirectory().toPosix()}'.`,
-					result.length > 0 ? `Here's the output so far:\n${result}\n` : "\n",
-					`<user_message>\n${text}\n</user_message>`,
-				].join("\n"),
-				images,
-			),
-		]
-	} else if (completed || exitDetails) {
+	if (completed || exitDetails) {
 		const currentWorkingDir = terminal.getCurrentWorkingDirectory().toPosix()
 
 		// Use persisted output format when output was truncated and spilled to disk

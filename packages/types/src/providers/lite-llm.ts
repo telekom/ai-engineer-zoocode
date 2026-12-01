@@ -1,4 +1,4 @@
-import type { ModelInfo } from "../model.js"
+import { type ModelInfo } from "../model.js"
 
 // https://docs.litellm.ai/
 export const litellmDefaultModelId = "claude-3-7-sonnet-20250219"
@@ -24,14 +24,12 @@ export const litellmDefaultModelInfo: ModelInfo = {
  *
  * Rather than matching model-family substrings with a regex (which can
  * over-match unrelated aliases, e.g. a family fragment appearing inside a
- * longer unrelated model id), this is an explicit list of the exact model
- * ids that set `preserveReasoning: true` in their native provider config
- * (see deepseek.ts, mimo.ts, moonshot.ts, bedrock.ts, fireworks.ts, zai.ts,
- * minimax.ts, opencode-go.ts). The same behavior is inferred for a
- * LiteLLM-routed alias of the same underlying model. Keep this list in sync
- * with those registries. This is still best-effort: unrecognized aliases or
- * renamed deployments will not match, and callers should treat it as a
- * heuristic, not a source of truth.
+ * longer unrelated model id), this is an explicit list of models whose
+ * OpenAI-compatible routes use interleaved `reasoning_content`. Native
+ * provider metadata informs this list where applicable, but gateway routes
+ * can have different preservation semantics. This is still best-effort:
+ * unrecognized aliases or renamed deployments will not match, and callers
+ * should treat it as a heuristic, not a source of truth.
  */
 export const LITELLM_PRESERVE_REASONING_MODEL_IDS = [
 	// deepseek.ts
@@ -56,6 +54,8 @@ export const LITELLM_PRESERVE_REASONING_MODEL_IDS = [
 	"glm-5",
 	"glm-5.1",
 	"glm-5.2",
+	"glm-5.3",
+	"glm-5.3-flash",
 	"glm-5-turbo",
 
 	// bedrock.ts, minimax.ts, opencode-go.ts
@@ -74,6 +74,7 @@ export const LITELLM_PRESERVE_REASONING_MODEL_IDS = [
 	"qwen3.6-plus",
 	"qwen3.7-plus",
 	"qwen3.7-max",
+	"qwen3.8-max",
 ] as const
 
 const LITELLM_PRESERVE_REASONING_MODEL_ID_SET = new Set<string>(LITELLM_PRESERVE_REASONING_MODEL_IDS)
@@ -95,4 +96,13 @@ export function isLiteLLMPreserveReasoningModel(modelName: string | undefined): 
 	const modelId = normalized.split("/").pop()
 
 	return modelId !== undefined && LITELLM_PRESERVE_REASONING_MODEL_ID_SET.has(modelId)
+}
+
+/**
+ * Checks whether `modelName` (a LiteLLM alias or routed `litellm_params.model`
+ * value) names a Gemini 2.5 or later model. These models validate thought
+ * signatures on function calls.
+ */
+export function isLiteLLMThoughtSignatureModel(modelName: string | undefined): boolean {
+	return /gemini[-\s](?:2\.5|[3-9]|[1-9]\d)/i.test(modelName ?? "")
 }

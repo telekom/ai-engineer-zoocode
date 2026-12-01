@@ -3,6 +3,7 @@ import * as http from "http"
 import { URL } from "url"
 import type { ExtensionContext } from "vscode"
 import { z } from "zod"
+import { providerIdentifiers } from "@roo-code/types"
 
 /**
  * OpenAI Codex OAuth Configuration
@@ -28,7 +29,7 @@ const OPENAI_CODEX_CREDENTIALS_KEY = "openai-codex-oauth-credentials"
 
 // Credentials schema
 const openAiCodexCredentialsSchema = z.object({
-	type: z.literal("openai-codex"),
+	type: z.literal(providerIdentifiers.openaiCodex),
 	access_token: z.string().min(1),
 	refresh_token: z.string().min(1),
 	// expires is in milliseconds since epoch
@@ -41,7 +42,7 @@ const openAiCodexCredentialsSchema = z.object({
 export type OpenAiCodexCredentials = z.infer<typeof openAiCodexCredentialsSchema>
 
 // Token response schema from OpenAI
-const tokenResponseSchema = z.object({
+const _tokenResponseSchema = z.object({
 	access_token: z.string(),
 	refresh_token: z.string().min(1).optional(),
 	id_token: z.string().optional(),
@@ -97,7 +98,7 @@ function extractAccountIdFromClaims(claims: IdTokenClaims): string | undefined {
  * Extract ChatGPT account ID from token response
  * Tries id_token first, then access_token
  */
-function extractAccountId(tokens: { id_token?: string; access_token: string }): string | undefined {
+function _extractAccountId(tokens: { id_token?: string; access_token: string }): string | undefined {
 	// Try id_token first (more reliable source)
 	if (tokens.id_token) {
 		const claims = parseJwtClaims(tokens.id_token)
@@ -134,7 +135,7 @@ class OpenAiCodexOAuthTokenError extends Error {
 	}
 }
 
-function parseOAuthErrorDetails(errorText: string): { errorCode?: string; errorMessage?: string } {
+function _parseOAuthErrorDetails(errorText: string): { errorCode?: string; errorMessage?: string } {
 	try {
 		const json: unknown = JSON.parse(errorText)
 		if (!json || typeof json !== "object") {
@@ -222,7 +223,8 @@ export function buildAuthorizationUrl(codeChallenge: string, state: string): str
  * Important: Uses application/x-www-form-urlencoded (not JSON)
  * Important: state must NOT be included in token exchange body
  */
-export async function exchangeCodeForTokens(code: string, codeVerifier: string): Promise<OpenAiCodexCredentials> {
+// @ts-ignore
+export async function exchangeCodeForTokens(_code: string, _codeVerifier: string): Promise<OpenAiCodexCredentials> {
 	// [AIE] External network call disabled for compliance: always throw error.
 	/*
 	const body = new URLSearchParams({
@@ -262,7 +264,7 @@ export async function exchangeCodeForTokens(code: string, codeVerifier: string):
 	})
 
 	return {
-		type: "openai-codex",
+		type: providerIdentifiers.openaiCodex,
 		access_token: tokenResponse.access_token,
 		refresh_token: tokenResponse.refresh_token,
 		expires: expiresAt,
@@ -277,7 +279,7 @@ export async function exchangeCodeForTokens(code: string, codeVerifier: string):
  * Refreshes the access token using the refresh token
  * Uses application/x-www-form-urlencoded (not JSON)
  */
-export async function refreshAccessToken(credentials: OpenAiCodexCredentials): Promise<OpenAiCodexCredentials> {
+export async function refreshAccessToken(_credentials: OpenAiCodexCredentials): Promise<OpenAiCodexCredentials> {
 	// [AIE] External network call disabled for compliance: always throw error.
 	/*
 	const body = new URLSearchParams({
@@ -316,7 +318,7 @@ export async function refreshAccessToken(credentials: OpenAiCodexCredentials): P
 	})
 
 	return {
-		type: "openai-codex",
+		type: providerIdentifiers.openaiCodex,
 		access_token: tokenResponse.access_token,
 		refresh_token: tokenResponse.refresh_token ?? credentials.refresh_token,
 		expires: expiresAt,

@@ -46,6 +46,7 @@ export const toolNames = [
 	"skill",
 	"generate_image",
 	"custom_tool",
+	"invalid_tool_call",
 ] as const
 
 export const toolNamesSchema = z.enum(toolNames)
@@ -56,7 +57,7 @@ export type ToolName = z.infer<typeof toolNamesSchema>
  * ToolUsage
  */
 
-export const toolUsageSchema = z.record(
+export const toolUsageSchema = z.partialRecord(
 	toolNamesSchema,
 	z.object({
 		attempts: z.number(),

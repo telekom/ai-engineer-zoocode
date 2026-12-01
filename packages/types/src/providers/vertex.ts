@@ -1,4 +1,13 @@
-import type { ModelInfo } from "../model.js"
+import { z } from "zod"
+
+import { type ModelInfo } from "../model.js"
+import { providerIdentifiers } from "../provider-identifiers.js"
+import {
+	API_MODEL_ID_FIELD,
+	apiModelIdProviderModelShape,
+	createModelIdAccessor,
+	createProviderDefinition,
+} from "./common.js"
 
 // https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-claude
 export type VertexModelId = keyof typeof vertexModels
@@ -6,6 +15,113 @@ export type VertexModelId = keyof typeof vertexModels
 export const vertexDefaultModelId: VertexModelId = "claude-sonnet-4-5@20250929"
 
 export const vertexModels = {
+	// Use thinking levels. Google does not support budgets or custom temperature for these models.
+	// Flash, Carbon, and Hydrogen prices come from the Gemini API. Neon uses verified Vertex global prices.
+	// Flash works in Express mode and rejects xhigh.
+	// Carbon and Hydrogen work with locations/global. Both return 404 with locations/us-central1.
+	// Carbon rejects xhigh. Hydrogen accepts xhigh.
+	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4
+	// https://aistudio.google.com/docs/models/gemini-3.8-flash
+	"gemini-3.8-flash": {
+		maxTokens: 65_536,
+		contextWindow: 1_048_576,
+		supportsImages: true,
+		supportsPromptCache: true,
+		supportsReasoningEffort: ["low", "medium", "high"],
+		reasoningEffort: "medium",
+		supportsReasoningBudget: false,
+		supportsTemperature: false,
+		// Track price updates: https://github.com/Zoo-Code-Org/Zoo-Code/issues/2642
+		// TODO (2027-01-01): Set input to $1.50, output to $7.50, and cache reads to $0.15 per million tokens.
+		// Google lists cache storage per hour, not a separate cache write price.
+		inputPrice: 0.75,
+		outputPrice: 3.75,
+		cacheReadsPrice: 0.075,
+	},
+	// https://aistudio.google.com/docs/models/gemini-4-carbon
+	"gemini-4-carbon": {
+		maxTokens: 65_536,
+		contextWindow: 1_048_576,
+		supportsImages: true,
+		supportsPromptCache: true,
+		// Only implicit caching is supported.
+		supportsReasoningEffort: ["low", "medium", "high"],
+		reasoningEffort: "medium",
+		supportsReasoningBudget: false,
+		supportsTemperature: false,
+		// Track price updates: https://github.com/Zoo-Code-Org/Zoo-Code/issues/2642
+		// TODO (2026-12-01): Set input to $4, output to $20, and cache reads to $0.20 per million tokens.
+		inputPrice: 2,
+		outputPrice: 10,
+		cacheReadsPrice: 0.1,
+	},
+	// https://aistudio.google.com/docs/models/gemini-4-hydrogen
+	"gemini-4-hydrogen": {
+		maxTokens: 65_536,
+		contextWindow: 1_048_576,
+		supportsImages: true,
+		supportsPromptCache: true,
+		// Only implicit caching is supported.
+		supportsReasoningEffort: ["low", "medium", "high", "xhigh"],
+		reasoningEffort: "high",
+		supportsReasoningBudget: false,
+		supportsTemperature: false,
+		inputPrice: 1.5,
+		outputPrice: 7.5,
+		cacheReadsPrice: 0.075,
+	},
+	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-neon
+	// Available in global, us, and eu. Prices use the standard global tier, verified 2026-11-22.
+	// https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing
+	"gemini-4-neon": {
+		maxTokens: 65_536,
+		contextWindow: 1_048_576,
+		supportsImages: true,
+		supportsPromptCache: true,
+		// Only implicit caching is supported.
+		supportsReasoningEffort: ["low", "medium", "high", "xhigh"],
+		reasoningEffort: "high",
+		supportsReasoningBudget: false,
+		supportsTemperature: false,
+		inputPrice: 3,
+		outputPrice: 15,
+		cacheReadsPrice: 0.15,
+	},
+	// https://cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-argon
+	// Available in the global, us, and eu locations.
+	"gemini-4-argon": {
+		maxTokens: 65_536, // Single-request streaming cap; long decodes up to 1M via continuation tokens.
+		contextWindow: 1_048_576, // Shared across input, thinking, and output tokens.
+		supportsImages: true,
+		// Implicit caching only (automatic for prompt prefixes >= 6,144 tokens);
+		// explicit context caching is not supported on this model.
+		supportsPromptCache: true,
+		supportsReasoningEffort: ["low", "medium", "high"],
+		reasoningEffort: "medium",
+		// thinking_budget returns an HTTP 400 error on this model.
+		supportsReasoningBudget: false,
+		// The backend ignores temperature/top_p/top_k.
+		supportsTemperature: false,
+		// Standard tier promo pricing (Global) through Nov 30, 2026; from
+		// Dec 1, 2026: input $4.00, output $20.00, cached input $0.20 per 1M
+		// tokens. Non-global locations are +10%.
+		inputPrice: 2.0,
+		outputPrice: 10.0, // Includes thinking tokens.
+		cacheReadsPrice: 0.1,
+	},
+	"gemini-3.7-flash": {
+		maxTokens: 65_536,
+		contextWindow: 1_048_576,
+		supportsImages: true,
+		supportsPromptCache: true,
+		supportsReasoningEffort: ["low", "medium", "high"],
+		reasoningEffort: "medium",
+		inputPrice: 0.75,
+		outputPrice: 3.75,
+		cacheReadsPrice: 0.075,
+		cacheWritesPrice: 0.5,
+		supportsReasoningBudget: false,
+	},
 	"gemini-3.6-flash": {
 		maxTokens: 65_536,
 		contextWindow: 1_048_576,
@@ -383,6 +499,20 @@ export const vertexModels = {
 		description:
 			"Claude Sonnet 5 is the best combination of speed and intelligence, optimized for coding, tool use, and agentic workflows.",
 	},
+	"claude-sonnet-5-5": {
+		maxTokens: 128_000,
+		contextWindow: 1_000_000,
+		supportsImages: true,
+		supportsPromptCache: true,
+		inputPrice: 2.0,
+		outputPrice: 10.0,
+		cacheWritesPrice: 2.5,
+		cacheReadsPrice: 0.1,
+		supportsReasoningBudget: true,
+		supportsReasoningBinary: true,
+		supportsTemperature: false,
+		description: "Claude Sonnet 5.5 is the best combination of speed and intelligence for everyday tasks.",
+	},
 	"claude-haiku-4-5@20251001": {
 		maxTokens: 8192,
 		contextWindow: 200_000,
@@ -475,6 +605,53 @@ export const vertexModels = {
 		supportsReasoningBinary: true,
 		supportsTemperature: false,
 		description: "Claude Opus 5 is Anthropic's most capable model for complex agentic coding and enterprise work.",
+	},
+	"claude-opus-5-5": {
+		maxTokens: 128_000, // 128K max output tokens per the Anthropic model card (same across all platforms).
+		contextWindow: 1_000_000, // 1M context window native (no beta header required)
+		supportsImages: true,
+		supportsPromptCache: true,
+		inputPrice: 4.0, // $4 per million input tokens
+		outputPrice: 20.0, // $20 per million output tokens
+		cacheWritesPrice: 5.0, // $5 per million tokens
+		cacheReadsPrice: 0.2, // $0.20 per million tokens
+		supportsReasoningBudget: true,
+		supportsReasoningBinary: true,
+		supportsTemperature: false,
+		description:
+			"Claude Opus 5.5 is Anthropic's most capable model for complex agentic coding and enterprise work.",
+	},
+	"claude-haiku-5-5": {
+		maxTokens: 128_000,
+		contextWindow: 1_000_000, // 1M context window native (no beta header required)
+		supportsImages: true,
+		supportsPromptCache: true,
+		// Standard pricing (prompts of 100,000 tokens or fewer). Prompts over
+		// 100,000 tokens bill at higher tiered rates per Anthropic's pricing page.
+		inputPrice: 0.1, // $0.10 per million input tokens
+		outputPrice: 0.5, // $0.50 per million output tokens
+		cacheWritesPrice: 0.125, // $0.125 per million tokens (5m cache writes)
+		cacheReadsPrice: 0.01, // $0.01 per million tokens (cache hits / refreshes)
+		supportsReasoningBudget: true,
+		supportsReasoningBinary: true,
+		supportsTemperature: false,
+		description:
+			"Claude Haiku 5.5 is the fastest, most efficient Claude 5.5 model, built for high-volume, latency-sensitive coding and agent work.",
+	},
+	"claude-fable-5-1": {
+		maxTokens: 128_000,
+		contextWindow: 1_000_000,
+		supportsImages: true,
+		supportsPromptCache: true,
+		inputPrice: 10.0,
+		outputPrice: 50.0,
+		cacheWritesPrice: 12.5,
+		cacheReadsPrice: 0.25,
+		supportsReasoningBudget: true,
+		supportsReasoningBinary: true,
+		supportsTemperature: false,
+		description:
+			"Claude Fable 5.1 extends Fable 5 with stronger long-running agentic coding, multistep research, and document work.",
 	},
 	"claude-fable-5": {
 		maxTokens: 8192,
@@ -730,3 +907,18 @@ export const VERTEX_REGIONS = [
 	{ value: "me-central1", label: "me-central1" },
 	{ value: "africa-south1", label: "africa-south1" },
 ]
+
+export const vertexProviderDefinition = createProviderDefinition({
+	apiProvider: providerIdentifiers.vertex,
+	modelIdKey: API_MODEL_ID_FIELD,
+	getModelId: createModelIdAccessor(API_MODEL_ID_FIELD),
+	getDefaultModelId: () => vertexDefaultModelId,
+	schema: {
+		...apiModelIdProviderModelShape,
+		vertexKeyFile: z.string().optional(),
+		vertexJsonCredentials: z.string().optional(),
+		vertexProjectId: z.string().optional(),
+		vertexRegion: z.string().optional(),
+		vertex1MContext: z.boolean().optional(), // Enable 'context-1m-2025-08-07' beta for 1M context window.
+	},
+})

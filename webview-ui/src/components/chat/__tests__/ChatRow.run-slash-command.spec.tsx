@@ -1,13 +1,11 @@
 import React from "react"
-import { render } from "@/utils/test-utils"
+import { renderWithExtensionState } from "@/utils/test-utils"
 import { describe, it, expect, beforeEach, vi } from "vitest"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { ExtensionStateContextProvider } from "@src/context/ExtensionStateContext"
 import { ChatRowContent } from "../ChatRow"
 
 // Mock i18n
-vi.mock("react-i18next", () => ({
-	useTranslation: () => ({
+vi.mock("@src/i18n/TranslationContext", () => ({
+	useAppTranslation: () => ({
 		t: (key: string) => {
 			const translations: Record<string, string> = {
 				"chat:slashCommand.wantsToRun": "Roo wants to run slash command:",
@@ -16,12 +14,11 @@ vi.mock("react-i18next", () => ({
 			return translations[key] || key
 		},
 	}),
+}))
+
+vi.mock("react-i18next", () => ({
 	Trans: ({ i18nKey, children }: { i18nKey: string; children?: React.ReactNode }) => {
 		return <>{children || i18nKey}</>
-	},
-	initReactI18next: {
-		type: "3rdParty",
-		init: () => {},
 	},
 }))
 
@@ -30,25 +27,19 @@ vi.mock("@vscode/webview-ui-toolkit/react", () => ({
 	VSCodeBadge: ({ children, ...props }: { children: React.ReactNode }) => <span {...props}>{children}</span>,
 }))
 
-const queryClient = new QueryClient()
-
 const renderChatRowWithProviders = (message: any, isExpanded = false) => {
-	return render(
-		<ExtensionStateContextProvider>
-			<QueryClientProvider client={queryClient}>
-				<ChatRowContent
-					message={message}
-					isExpanded={isExpanded}
-					isLast={false}
-					isStreaming={false}
-					onToggleExpand={mockOnToggleExpand}
-					onSuggestionClick={mockOnSuggestionClick}
-					onBatchFileResponse={mockOnBatchFileResponse}
-					onFollowUpUnmount={mockOnFollowUpUnmount}
-					isFollowUpAnswered={false}
-				/>
-			</QueryClientProvider>
-		</ExtensionStateContextProvider>,
+	return renderWithExtensionState(
+		<ChatRowContent
+			message={message}
+			isExpanded={isExpanded}
+			isLast={false}
+			isStreaming={false}
+			onToggleExpand={mockOnToggleExpand}
+			onSuggestionClick={mockOnSuggestionClick}
+			onBatchFileResponse={mockOnBatchFileResponse}
+			onFollowUpUnmount={mockOnFollowUpUnmount}
+			isFollowUpAnswered={false}
+		/>,
 	)
 }
 
@@ -99,7 +90,7 @@ describe("ChatRow - runSlashCommand tool", () => {
 
 		expect(getByText("Roo wants to run slash command:")).toBeInTheDocument()
 		expect(getByText("/test")).toBeInTheDocument()
-		expect(getByText("Arguments:")).toBeInTheDocument()
+		expect(getByText("chat:arguments")).toBeInTheDocument()
 		expect(getByText("focus on unit tests")).toBeInTheDocument()
 		expect(getByText("Run project tests")).toBeInTheDocument()
 		expect(getByText("project")).toBeInTheDocument()

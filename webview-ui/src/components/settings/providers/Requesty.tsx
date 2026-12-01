@@ -6,6 +6,8 @@ import {
 	type OrganizationAllowList,
 	type RouterModels,
 	requestyDefaultModelId,
+	providerIdentifiers,
+	RouterModelsMessageType,
 } from "@roo-code/types"
 
 import { vscode } from "@src/utils/vscode"
@@ -44,8 +46,8 @@ export const Requesty = ({
 
 	// This ensures that the "Use custom URL" checkbox is hidden when the user deletes the URL.
 	useEffect(() => {
-		setRequestyEndpointSelected(!!apiConfiguration?.requestyBaseUrl)
-	}, [apiConfiguration?.requestyBaseUrl])
+		setRequestyEndpointSelected(!!apiConfiguration.requestyBaseUrl)
+	}, [apiConfiguration.requestyBaseUrl])
 
 	const handleInputChange = useCallback(
 		<K extends keyof ProviderSettings, E>(
@@ -59,7 +61,7 @@ export const Requesty = ({
 	)
 
 	const getApiKeyUrl = () => {
-		const callbackUrl = getCallbackUrl("requesty", uriScheme)
+		const callbackUrl = getCallbackUrl(providerIdentifiers.requesty, uriScheme)
 		const baseUrl = toRequestyServiceUrl(apiConfiguration.requestyBaseUrl, "app")
 
 		const authUrl = new URL(`oauth/authorize?callback_url=${callbackUrl}`, baseUrl)
@@ -70,14 +72,14 @@ export const Requesty = ({
 	return (
 		<>
 			<VSCodeTextField
-				value={apiConfiguration?.requestyApiKey || ""}
+				value={apiConfiguration.requestyApiKey || ""}
 				type="password"
 				onInput={handleInputChange("requestyApiKey")}
 				placeholder={t("settings:providers.getRequestyApiKey")}
 				className="w-full">
 				<div className="flex justify-between items-center mb-1">
 					<label className="block font-medium">{t("settings:providers.requestyApiKey")}</label>
-					{apiConfiguration?.requestyApiKey && (
+					{apiConfiguration.requestyApiKey && (
 						<RequestyBalanceDisplay
 							baseUrl={apiConfiguration.requestyBaseUrl}
 							apiKey={apiConfiguration.requestyApiKey}
@@ -116,7 +118,7 @@ export const Requesty = ({
 			</VSCodeCheckbox>
 			{requestyEndpointSelected && (
 				<VSCodeTextField
-					value={apiConfiguration?.requestyBaseUrl || ""}
+					value={apiConfiguration.requestyBaseUrl || ""}
 					type="text"
 					onInput={handleInputChange("requestyBaseUrl")}
 					placeholder={t("settings:providers.getRequestyBaseUrl")}
@@ -129,7 +131,10 @@ export const Requesty = ({
 			<Button
 				variant="outline"
 				onClick={() => {
-					vscode.postMessage({ type: "requestRouterModels", values: { provider: "requesty", refresh: true } })
+					vscode.postMessage({
+						type: RouterModelsMessageType.requestRouterModels,
+						values: { provider: providerIdentifiers.requesty, refresh: true },
+					})
 				}}>
 				<div className="flex items-center gap-2">
 					<span className="codicon codicon-refresh" />

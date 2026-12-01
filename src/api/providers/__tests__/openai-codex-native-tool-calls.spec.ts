@@ -7,6 +7,8 @@ import type { ApiHandlerOptions } from "../../../shared/api"
 import { NativeToolCallParser } from "../../../core/assistant-message/NativeToolCallParser"
 import { openAiCodexOAuthManager } from "../../../integrations/openai-codex/oauth"
 import { Package } from "../../../shared/package"
+import type { ApiStreamChunk } from "../../../api/transform/stream"
+import { asyncStreamFrom, collectStream } from "../../../test-utils/stream"
 
 describe("OpenAiCodexHandler native tool calls", () => {
 	let handler: OpenAiCodexHandler
@@ -14,8 +16,6 @@ describe("OpenAiCodexHandler native tool calls", () => {
 
 	beforeEach(() => {
 		vi.restoreAllMocks()
-		NativeToolCallParser.clearRawChunkState()
-		NativeToolCallParser.clearAllStreamingToolCalls()
 
 		mockOptions = {
 			apiModelId: "gpt-5.2-2025-12-11",
@@ -31,9 +31,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		// Mock OpenAI SDK streaming (preferred path).
 		;(handler as any).client = {
 			responses: {
-				create: vi.fn().mockResolvedValue({
-					async *[Symbol.asyncIterator]() {
-						yield {
+				create: vi.fn().mockResolvedValue(
+					asyncStreamFrom([
+						{
 							type: "response.output_item.added",
 							item: {
 								type: "function_call",
@@ -42,15 +42,14 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								arguments: "",
 							},
 							output_index: 0,
-						}
-						yield {
+						},
+						{
 							type: "response.function_call_arguments.delta",
 							delta: '{"result":"hi"}',
-							// Note: intentionally omit call_id + name to simulate tool-call-only streams.
 							item_id: "fc_1",
 							output_index: 0,
-						}
-						yield {
+						},
+						{
 							type: "response.completed",
 							response: {
 								id: "resp_1",
@@ -65,9 +64,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								],
 								usage: { input_tokens: 1, output_tokens: 1 },
 							},
-						}
-					},
-				}),
+						},
+					]),
+				),
 			},
 		}
 
@@ -76,17 +75,21 @@ describe("OpenAiCodexHandler native tool calls", () => {
 			tools: [],
 		})
 
-		const chunks: any[] = []
+		const parserScope = NativeToolCallParser.createScope()
+		const chunks: ApiStreamChunk[] = []
 		for await (const chunk of stream) {
 			chunks.push(chunk)
 			if (chunk.type === "tool_call_partial") {
 				// Simulate Task.ts behavior so finish_reason handling can emit tool_call_end elsewhere
-				NativeToolCallParser.processRawChunk({
-					index: chunk.index,
-					id: chunk.id,
-					name: chunk.name,
-					arguments: chunk.arguments,
-				})
+				NativeToolCallParser.processRawChunk(
+					{
+						index: chunk.index,
+						id: chunk.id,
+						name: chunk.name,
+						arguments: chunk.arguments,
+					},
+					parserScope,
+				)
 			}
 		}
 
@@ -104,9 +107,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
 		;(handler as any).client = {
 			responses: {
-				create: vi.fn().mockResolvedValue({
-					async *[Symbol.asyncIterator]() {
-						yield {
+				create: vi.fn().mockResolvedValue(
+					asyncStreamFrom([
+						{
 							type: "response.output_item.done",
 							item: {
 								type: "message",
@@ -114,8 +117,8 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								content: [{ type: "output_text", text: "hello from spark" }],
 							},
 							output_index: 0,
-						}
-						yield {
+						},
+						{
 							type: "response.completed",
 							response: {
 								id: "resp_done_only",
@@ -129,9 +132,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								],
 								usage: { input_tokens: 1, output_tokens: 2 },
 							},
-						}
-					},
-				}),
+						},
+					]),
+				),
 			},
 		}
 
@@ -140,10 +143,7 @@ describe("OpenAiCodexHandler native tool calls", () => {
 			tools: [],
 		})
 
-		const chunks: any[] = []
-		for await (const chunk of stream) {
-			chunks.push(chunk)
-		}
+		const chunks = await collectStream(stream)
 
 		const textChunks = chunks.filter((c) => c.type === "text")
 		expect(textChunks.length).toBeGreaterThan(0)
@@ -155,9 +155,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
 		;(handler as any).client = {
 			responses: {
-				create: vi.fn().mockResolvedValue({
-					async *[Symbol.asyncIterator]() {
-						yield {
+				create: vi.fn().mockResolvedValue(
+					asyncStreamFrom([
+						{
 							type: "response.completed",
 							response: {
 								id: "resp_completed_only",
@@ -171,9 +171,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								],
 								usage: { input_tokens: 1, output_tokens: 2 },
 							},
-						}
-					},
-				}),
+						},
+					]),
+				),
 			},
 		}
 
@@ -182,10 +182,7 @@ describe("OpenAiCodexHandler native tool calls", () => {
 			tools: [],
 		})
 
-		const chunks: any[] = []
-		for await (const chunk of stream) {
-			chunks.push(chunk)
-		}
+		const chunks = await collectStream(stream)
 
 		const textChunks = chunks.filter((c) => c.type === "text")
 		expect(textChunks.length).toBeGreaterThan(0)
@@ -197,13 +194,13 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
 		;(handler as any).client = {
 			responses: {
-				create: vi.fn().mockResolvedValue({
-					async *[Symbol.asyncIterator]() {
-						yield {
+				create: vi.fn().mockResolvedValue(
+					asyncStreamFrom([
+						{
 							type: "response.output_text.done",
 							text: "done-event text only",
-						}
-						yield {
+						},
+						{
 							type: "response.completed",
 							response: {
 								id: "resp_done_text_only",
@@ -211,9 +208,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								output: [],
 								usage: { input_tokens: 1, output_tokens: 2 },
 							},
-						}
-					},
-				}),
+						},
+					]),
+				),
 			},
 		}
 
@@ -222,10 +219,7 @@ describe("OpenAiCodexHandler native tool calls", () => {
 			tools: [],
 		})
 
-		const chunks: any[] = []
-		for await (const chunk of stream) {
-			chunks.push(chunk)
-		}
+		const chunks = await collectStream(stream)
 
 		const textChunks = chunks.filter((c) => c.type === "text")
 		expect(textChunks.length).toBeGreaterThan(0)
@@ -237,9 +231,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
 		;(handler as any).client = {
 			responses: {
-				create: vi.fn().mockResolvedValue({
-					async *[Symbol.asyncIterator]() {
-						yield {
+				create: vi.fn().mockResolvedValue(
+					asyncStreamFrom([
+						{
 							type: "response.output_item.done",
 							item: {
 								type: "function_call",
@@ -248,8 +242,8 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								arguments: '{"result":"ok"}',
 							},
 							output_index: 0,
-						}
-						yield {
+						},
+						{
 							type: "response.completed",
 							response: {
 								id: "resp_done_tool_only",
@@ -257,9 +251,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								output: [],
 								usage: { input_tokens: 1, output_tokens: 2 },
 							},
-						}
-					},
-				}),
+						},
+					]),
+				),
 			},
 		}
 
@@ -268,10 +262,7 @@ describe("OpenAiCodexHandler native tool calls", () => {
 			tools: [],
 		})
 
-		const chunks: any[] = []
-		for await (const chunk of stream) {
-			chunks.push(chunk)
-		}
+		const chunks = await collectStream(stream)
 
 		const toolCalls = chunks.filter((c) => c.type === "tool_call")
 		expect(toolCalls.length).toBeGreaterThan(0)
@@ -287,9 +278,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
 		;(handler as any).client = {
 			responses: {
-				create: vi.fn().mockResolvedValue({
-					async *[Symbol.asyncIterator]() {
-						yield {
+				create: vi.fn().mockResolvedValue(
+					asyncStreamFrom([
+						{
 							type: "response.content_part.added",
 							part: {
 								type: "output_text",
@@ -297,8 +288,8 @@ describe("OpenAiCodexHandler native tool calls", () => {
 							},
 							output_index: 0,
 							content_index: 0,
-						}
-						yield {
+						},
+						{
 							type: "response.completed",
 							response: {
 								id: "resp_content_part",
@@ -306,9 +297,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								output: [],
 								usage: { input_tokens: 1, output_tokens: 2 },
 							},
-						}
-					},
-				}),
+						},
+					]),
+				),
 			},
 		}
 
@@ -317,10 +308,7 @@ describe("OpenAiCodexHandler native tool calls", () => {
 			tools: [],
 		})
 
-		const chunks: any[] = []
-		for await (const chunk of stream) {
-			chunks.push(chunk)
-		}
+		const chunks = await collectStream(stream)
 
 		const textChunks = chunks.filter((c) => c.type === "text")
 		expect(textChunks.length).toBeGreaterThan(0)
@@ -332,12 +320,12 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
 		;(handler as any).client = {
 			responses: {
-				create: vi.fn().mockResolvedValue({
-					async *[Symbol.asyncIterator]() {
-						yield { type: "response.output_text.delta", delta: "hello " }
-						yield { type: "response.output_text.delta", delta: "world" }
-						yield { type: "response.output_text.done", text: "hello world" }
-						yield {
+				create: vi.fn().mockResolvedValue(
+					asyncStreamFrom([
+						{ type: "response.output_text.delta", delta: "hello " },
+						{ type: "response.output_text.delta", delta: "world" },
+						{ type: "response.output_text.done", text: "hello world" },
+						{
 							type: "response.completed",
 							response: {
 								id: "resp_delta_done",
@@ -345,9 +333,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								output: [],
 								usage: { input_tokens: 1, output_tokens: 2 },
 							},
-						}
-					},
-				}),
+						},
+					]),
+				),
 			},
 		}
 
@@ -356,10 +344,7 @@ describe("OpenAiCodexHandler native tool calls", () => {
 			tools: [],
 		})
 
-		const chunks: any[] = []
-		for await (const chunk of stream) {
-			chunks.push(chunk)
-		}
+		const chunks = await collectStream(stream)
 
 		const textChunks = chunks.filter((c) => c.type === "text")
 		expect(textChunks.map((c) => c.text).join("")).toBe("hello world")
@@ -370,16 +355,16 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
 		;(handler as any).client = {
 			responses: {
-				create: vi.fn().mockResolvedValue({
-					async *[Symbol.asyncIterator]() {
-						yield { type: "response.output_text.delta", delta: "hello world" }
-						yield {
+				create: vi.fn().mockResolvedValue(
+					asyncStreamFrom([
+						{ type: "response.output_text.delta", delta: "hello world" },
+						{
 							type: "response.content_part.added",
 							part: { type: "output_text", text: "hello world" },
 							output_index: 0,
 							content_index: 0,
-						}
-						yield {
+						},
+						{
 							type: "response.completed",
 							response: {
 								id: "resp_delta_content_part",
@@ -387,9 +372,9 @@ describe("OpenAiCodexHandler native tool calls", () => {
 								output: [],
 								usage: { input_tokens: 1, output_tokens: 2 },
 							},
-						}
-					},
-				}),
+						},
+					]),
+				),
 			},
 		}
 
@@ -398,10 +383,7 @@ describe("OpenAiCodexHandler native tool calls", () => {
 			tools: [],
 		})
 
-		const chunks: any[] = []
-		for await (const chunk of stream) {
-			chunks.push(chunk)
-		}
+		const chunks = await collectStream(stream)
 
 		const textChunks = chunks.filter((c) => c.type === "text")
 		expect(textChunks.map((c) => c.text).join("")).toBe("hello world")
@@ -411,10 +393,10 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		vi.spyOn(openAiCodexOAuthManager, "getAccessToken").mockResolvedValue("test-token")
 		vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
 
-		const mockCreate = vi.fn().mockResolvedValue({
-			async *[Symbol.asyncIterator]() {
-				yield { type: "response.output_text.delta", delta: "ok" }
-				yield {
+		const mockCreate = vi.fn().mockResolvedValue(
+			asyncStreamFrom([
+				{ type: "response.output_text.delta", delta: "ok" },
+				{
 					type: "response.completed",
 					response: {
 						id: "resp_sdk_headers",
@@ -422,18 +404,16 @@ describe("OpenAiCodexHandler native tool calls", () => {
 						output: [],
 						usage: { input_tokens: 1, output_tokens: 1 },
 					},
-				}
-			},
-		})
+				},
+			]),
+		)
 		;(handler as any).client = { responses: { create: mockCreate } }
 
 		const stream = handler.createMessage("system", [{ role: "user", content: "headers" } as any], {
 			taskId: "task-123",
 			tools: [],
 		})
-		for await (const _chunk of stream) {
-			// drain stream
-		}
+		await collectStream(stream)
 
 		expect(mockCreate).toHaveBeenCalledWith(
 			expect.anything(),
@@ -479,9 +459,7 @@ describe("OpenAiCodexHandler native tool calls", () => {
 			taskId: "task-456",
 			tools: [],
 		})
-		for await (const _chunk of stream) {
-			// drain stream
-		}
+		await collectStream(stream)
 
 		expect(mockFetch).toHaveBeenCalledWith(
 			expect.stringContaining("/responses"),
@@ -500,15 +478,20 @@ describe("OpenAiCodexHandler native tool calls", () => {
 		vi.spyOn(openAiCodexOAuthManager, "getAccessToken").mockResolvedValue("test-token")
 		vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
 
+		// Completions stream like everything else, so the SDK path is forced to fail and the
+		// hand-built SSE request is what these assertions inspect.
+		Reflect.set(handler, "client", {
+			responses: { create: vi.fn().mockRejectedValue(new Error("SDK unavailable")) },
+		})
 		const mockFetch = vi.fn().mockResolvedValue({
 			ok: true,
-			json: vi.fn().mockResolvedValue({
-				output: [
-					{
-						type: "message",
-						content: [{ type: "output_text", text: "done" }],
-					},
-				],
+			body: new ReadableStream({
+				start(controller) {
+					controller.enqueue(
+						new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"done"}\n\n'),
+					)
+					controller.close()
+				},
 			}),
 		})
 		global.fetch = mockFetch as any
@@ -542,5 +525,114 @@ describe("OpenAiCodexHandler native tool calls", () => {
 				}),
 			}),
 		)
+	})
+
+	describe("createMessage abort signal", () => {
+		it("should bridge the external abortSignal into the internal AbortController", async () => {
+			vi.spyOn(openAiCodexOAuthManager, "getAccessToken").mockResolvedValue("test-token")
+			vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
+
+			// The mock transport pauses mid-flight until the request-local signal aborts
+			const mockCreate = vi.fn().mockImplementation(async (_body: unknown, init?: { signal?: AbortSignal }) => {
+				return {
+					async *[Symbol.asyncIterator]() {
+						yield { type: "response.text.delta", delta: "test" }
+						await new Promise<void>((resolve) => {
+							const signal = init?.signal
+							if (!signal || signal.aborted) {
+								resolve()
+								return
+							}
+							signal.addEventListener("abort", () => resolve(), { once: true })
+						})
+						yield {
+							type: "response.completed",
+							response: {
+								id: "resp_1",
+								status: "completed",
+								output: [{ type: "message", content: [{ type: "output_text", text: "test" }] }],
+								usage: { input_tokens: 1, output_tokens: 1 },
+							},
+						}
+						// Arrives after the abort resolves the pause: the loop guard must break before
+						// processing the completed event and this delta.
+						yield { type: "response.text.delta", delta: "post-abort" }
+					},
+				}
+			})
+			Object.assign(handler, {
+				client: {
+					responses: { create: mockCreate },
+				},
+			})
+
+			const controller = new AbortController()
+			const stream = handler.createMessage("system", [{ role: "user", content: "hello" }], {
+				taskId: "t",
+				abortSignal: controller.signal,
+			})
+
+			// Consume the stream (the mock transport pauses mid-flight)
+			const collected = collectStream(stream)
+
+			// Wait until the request has started; the bridge listener is registered before
+			// the SDK call, so aborting now lands mid-flight
+			await vi.waitFor(() => expect(mockCreate).toHaveBeenCalled())
+
+			// Abort the external signal mid-flight; the bridge must abort the request-local controller
+			controller.abort()
+
+			const chunks = await collected
+			// Exactly the pre-abort delta: the completed event and the post-abort delta only arrive
+			// once the abort resolves the transport's pause, so the loop guard must break before
+			// processing either.
+			expect(chunks).toEqual([{ type: "text", text: "test" }])
+
+			expect(mockCreate).toHaveBeenCalled()
+			const createCallArgs = mockCreate.mock.calls[0][1] as { signal?: AbortSignal }
+			// The captured (request-local) signal passed to the SDK must now be aborted
+			expect(createCallArgs.signal).toBeDefined()
+			expect(createCallArgs.signal).toBeInstanceOf(AbortSignal)
+			expect(createCallArgs.signal?.aborted).toBe(true)
+		})
+
+		it("should immediately abort when the external signal is already aborted", async () => {
+			vi.spyOn(openAiCodexOAuthManager, "getAccessToken").mockResolvedValue("test-token")
+			vi.spyOn(openAiCodexOAuthManager, "getAccountId").mockResolvedValue("acct_test")
+
+			const mockCreate = vi.fn().mockResolvedValue({
+				async *[Symbol.asyncIterator]() {
+					yield { type: "response.text.delta", delta: "test" }
+					yield {
+						type: "response.completed",
+						response: {
+							id: "resp_1",
+							status: "completed",
+							output: [{ type: "message", content: [{ type: "output_text", text: "test" }] }],
+							usage: { input_tokens: 1, output_tokens: 1 },
+						},
+					}
+				},
+			})
+			Object.assign(handler, {
+				client: {
+					responses: { create: mockCreate },
+				},
+			})
+
+			const controller = new AbortController()
+			controller.abort() // Pre-abort
+
+			const stream = handler.createMessage("system", [{ role: "user", content: "hello" }], {
+				taskId: "t",
+				abortSignal: controller.signal,
+			})
+
+			// A pre-aborted signal settles in the OAuth race before the SDK is reached: the abort
+			// contract must win over the request setup, so the stream rejects and the SDK is never
+			// called with a signal that is already aborted.
+			await expect(collectStream(stream)).rejects.toMatchObject({ name: "AbortError" })
+			expect(mockCreate).not.toHaveBeenCalled()
+		})
 	})
 })

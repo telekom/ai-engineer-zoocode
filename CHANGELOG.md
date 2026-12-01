@@ -1,5 +1,760 @@
 # Zoo Code Changelog
 
+## [3.98.2]
+
+### Models and Provider Controls
+
+- Add Gemini 3.8 Flash and the Gemini 4 Carbon, Hydrogen, and Neon models to the Gemini catalog, with image support, thinking levels, prices, and `xhigh` reasoning support (#2067 by @mzakharocsc, PR #2640 by @edelauna)
+- Add opt-in Responses API support for OpenAI Compatible providers, so reasoning with tool use works on endpoints that require the Responses API (#1579 by @kostia-ivashchenko, #2040 by @jeannotdamoiseaux, PR #2498 by @zoomote)
+
+### Security and Reliability
+
+- Fix: Prevent Vertex Gemini requests from ending with a model turn (#1287 by @gh311, PR #2641 by @edelauna)
+- Fix: Keep Gemini thought signatures intact when LiteLLM truncates tool call ids (#2064 by @TGDone, PR #2119 by @PierrunoYT)
+- Fix: Fetch Ollama model metadata before context management, so tasks condense at the configured context limit (#1151 by @pmltn, PR #2520 by @zoomote)
+
+## [3.98.1]
+
+### Models and Provider Controls
+
+- Add GPT-6.2 Sol and Astra to OpenAI Native and Codex, and correct service-tier cost handling (#2483 by @WebMad, PR #2484 by @WebMad)
+- Add Claude Sonnet 5.5 across supported providers (#2335 by @hideki-kanehashi, PR #2521 by @bigyao25)
+- Add a reasoning effort override for each LiteLLM profile (#2199 by @RytisLT, PR #2476 by @RytisLT)
+- Expose Max reasoning effort for DeepSeek V4.1 Flash on OpenCode Go (#2477 by @haalogen, PR #2478 by @haalogen)
+
+### Security and Reliability
+
+- Restrict mention expansion to authorized user input (#2461 by @edelauna, PR #2421 by @coderabbitai)
+- Prevent content security policy injection through OpenRouter URLs (#2460 by @edelauna, PR #2422 by @coderabbitai)
+- Require consent before Requesty deep links replace provider credentials (PR #2408 by @coderabbitai)
+- Prevent code execution when parsing skill and command metadata (PR #2456 by @coderabbitai)
+- Harden skill and command metadata parsing (PR #2457 by @coderabbitai)
+- Prevent code execution when reading and updating skill metadata (PR #2465 by @coderabbitai)
+- Enforce the CLI host approval policy for task configurations (PR #2472 by @coderabbitai)
+- Escape untrusted text in all CLI approval prompts (PR #2473 by @coderabbitai)
+- Match symbolic links to workspace roots during automatic approval (PR #2454 by @WebMad)
+- Secure command parsing and improve task titles, cancellation, observation tracking, profiles, recovery, translations, and CI (PR #2455 by @coderabbitai)
+
+### Tools and Interface
+
+- Tell the model which command syntax cmd.exe and PowerShell use (PR #2115 by @PierrunoYT)
+- Translate the remaining hardcoded UI labels (#2425 by @rrewll, PR #2458 by @rrewll)
+- Add a shared tool router and invalidate its MCP index when servers change (PR #2322 by @edelauna)
+- Remove 35 broken or unmaintained MCP listings and retire the IO Intelligence provider (#2624 by @edelauna, PR #2625 by @zoomote)
+
+### Testing and Maintenance
+
+- Require authentication for the VS Code E2E mock server (PR #2474 by @coderabbitai)
+- Move shared skill test fixtures into a named test helper (PR #2417 by @easonLiangWorldedtech)
+- Correct two mutation-testing exclusion directives (PR #2428 by @easonLiangWorldedtech)
+- Add discussion forms and a PR checklist item for new provider and MCP listings (PR #2517 by @zoomote)
+- Use Simplified Technical English in listing discussion templates and remove title prefixes (PR #2518 by @zoomote)
+
+### Previous Release Housekeeping
+
+- Merge the previous v3.98.0 release preparation after publication (PR #2451 by @zoomote)
+
+## [3.98.0]
+
+- **Automatic task titles and finer model control:** Generate titles for new root tasks automatically and try the experimental dynamic thinking-effort setting.
+- **Expanded model and provider support:** Use GPT-6.1 Terra, fetch the latest Friendli model list, and keep Zoo Gateway first in provider settings.
+- **Safer, more responsive chats and edits:** Cancel OpenAI Native and Requesty requests cleanly, protect outside-workspace diffs from accidental auto-approval, switch UI languages consistently, and avoid ambiguous JSON backup recovery.
+
+### Automatic Task Titles and Model Controls
+
+- Automatically generate titles for new root tasks (#2333 by @daewoongoh, PR #2398 by @daewoongoh)
+- Add an experimental dynamic thinking-effort toggle (#2079 by @easonLiangWorldedtech, PR #1521 by @easonLiangWorldedtech)
+
+### Expanded Model and Provider Support
+
+- Add GPT-6.1 Terra support (#2380 by @bigyao25, PR #2379 by @bigyao25)
+- Fetch Friendli models from `/v1/models` (#2332 by @Lee-Si-Yoon, PR #2331 by @Lee-Si-Yoon)
+- Pin Zoo Gateway as the first provider in settings (PR #2419 by @taltas)
+
+### Safer, More Responsive Chats and Edits
+
+- Add abort-signal support for OpenAI Native (#404 by @Fuzzillogic, PR #1291 by @easonLiangWorldedtech)
+- Add abort-signal support for Requesty completePrompt and shared helpers (PR #1537 by @easonLiangWorldedtech)
+- Fix: Prevent apply_diff edits outside the workspace from being auto-approved (#2249 by @tvanomr, PR #2343 by @kanchinadd98)
+- Update outside-workspace apply_diff test doubles for guarded writes (PR #2372 by @easonLiangWorldedtech)
+- Fix: Keep UI text in the selected language after a language change (#2185 by @rrewll, PR #2194 by @rrewll)
+- Fix: Correct Marketplace tag tooltip and Clear tags translations (#2369 by @rrewll, PR #2373 by @rrewll)
+- Fix: Refuse ambiguous backup recency during JSON file recovery (PR #2395 by @easonLiangWorldedtech)
+
+### Task State and Internal Infrastructure
+
+- Add an observation registry and Task run-state fields (PR #2384 by @easonLiangWorldedtech)
+- Read abort and abortReason from run-state latches (#1797 by @edelauna, PR #2283 by @edelauna)
+
+### Testing, CI, and Repository Automation
+
+- Correct Turbo cache inputs and document the build cache input contract (#2290 by @edelauna, PR #2324 by @app/zoomote2)
+- Add flaky test detection to Playwright (PR #2358 by @rrewll)
+- Finish CSS transitions after visual theme changes in webview tests (#2326 by @rrewll, PR #2327 by @rrewll)
+
+### Dependencies and Maintenance
+
+- Update AI SDK core and providers (PR #2274 by @app/renovate)
+- Update AI SDKs and providers (PR #2276 by @app/renovate)
+- Update Zustand to v5.0.16 (PR #2275 by @app/renovate)
+- Update @types/katex (PR #2273 by @app/renovate)
+- Update @copilotkit/aimock to v1.47.0 (PR #2277 by @app/renovate)
+
+### Housekeeping
+
+- Merge the previous v3.96.0 release preparation after its publication; this is prior-release housekeeping, not a v3.98.0 feature (PR #2341 by @app/zoomote2)
+
+## [3.96.0]
+
+- ✨ **New chat settings and diagnostics:** Show message timestamps with configurable time and date formats, tune the prompt-cache TTL for Anthropic profiles, and generate privacy-safe diagnostics reports.
+- 💸 **More accurate provider costs and caching:** Keep Anthropic tool results intact, adopt cumulative output tokens in Anthropic and MiniMax costs, read DeepSeek prompt-cache counters, target the xAI Responses cache, and bill Mistral cache reads at 0.1x.
+- 🧭 **More reliable and faster chats:** Resume completed tasks after a restart, restore checkpoints when the saved commit is missing, auto-reload a dead webview renderer, throttle streaming updates, and load locales on demand.
+
+### New Chat Settings and Diagnostics
+
+- Add time and date format settings and message timestamps (#2221 by @KarthickMahalingam, PR #2223 by @KarthickMahalingam)
+- Add a user-facing prompt-cache TTL for Anthropic profiles (PR #2271 by @simurg79)
+- Add privacy-safe diagnostics reports (PR #2292 by @app/zoomote2)
+
+### More Accurate Provider Costs and Caching
+
+- Keep tool_result blocks contiguous in Anthropic requests by grouping image blocks separately (#1307 by @alaskanloosemoose-dotcom, PR #2243 by @myk1yt)
+- Adopt cumulative message_delta output tokens in Anthropic and MiniMax cost (#1727 by @myk1yt, PR #2242 by @myk1yt)
+- Read documented top-level prompt-cache counters for DeepSeek (PR #2252 by @myk1yt)
+- Send body prompt_cache_key for xAI Responses cache affinity (PR #2256 by @myk1yt)
+- Bill Mistral cache reads at 0.1x instead of the full input price (PR #2257 by @myk1yt)
+- Map xAI tool_choice to the Responses API shape with a typed request body (PR #2036 by @easonLiangWorldedtech)
+- Add MiMo V2.6 Flash and Pro model configurations for OpenCode Go (#1997 by @WebMad, PR #2246 by @myk1yt)
+
+### More Reliable and Faster Chats
+
+- Resume completed tasks after a restart when a message write is interrupted (#2130 by @edelauna, PR #2297 by @app/zoomote2)
+- Restore checkpoints when the saved commit is missing (PR #2269 by @simurg79)
+- Detect a dead webview renderer via heartbeat and auto-reload (PR #1715 by @myk1yt)
+- Report emergency condense like the automatic path (PR #1838 by @PierrunoYT)
+- Summarize only the API-visible history when condensing (#1342 by @RemainIndoors1, PR #2300 by @RytisLT)
+- Propagate beyond-EOF read-file errors instead of reporting the file as empty (PR #1734 by @myk1yt)
+- Throttle partial message updates while streaming (PR #2120 by @PierrunoYT)
+- Replace axios with fetch in key-info hooks (PR #2261 by @myk1yt)
+- Load locales on demand instead of eager-globbing all 18 (PR #2267 by @myk1yt)
+- Replace the debounce package with a local leading-edge helper (PR #2268 by @myk1yt)
+
+### New Features and Integrations
+
+- Add a dependency-free BM25 ranker tool (PR #1207 by @edelauna)
+- Add abort-signal wiring for lm-studio and qwen-code (PR #1309 by @easonLiangWorldedtech)
+- Add Keenable to the MCP marketplace (#2312 by @ilya-bogin-keenable, PR #2313 by @ilya-bogin-keenable)
+
+### Testing, CI, and Repository Automation
+
+- Cancel obsolete PR CI runs and remove duplicate builds (#2289 by @edelauna, PR #2294 by @app/zoomote2)
+- Post surviving mutants as a PR comment (#2287 by @edelauna, PR #2293 by @app/zoomote2)
+- Run webview CI tests with four workers (#2288 by @edelauna, PR #2308 by @app/zoomote2)
+- Use plugin-side related-test discovery for the extension package mutation gate (PR #2211 by @easonLiangWorldedtech)
+- Add test-utils guardrails and convert remaining stragglers (PR #2279 by @app/zoomote2)
+- Drop test-only tool-use interfaces from shared/tools (PR #2258 by @myk1yt)
+- Show the Zoo Code panel in the Solheim smoke video and bound the apt step (#2158 by @edelauna, PR #2195 by @app/zoomote2)
+
+### Refactoring and Code Health
+
+- Move default provider ID functionality into the provider definition (PR #2233 by @p12tic)
+- Resolve profile model IDs through provider definitions (PR #2239 by @p12tic)
+- Remove no-explicit-any suppressions in utils (PR #2281 by @app/zoomote2)
+- Remove no-explicit-any suppressions in small directories (PR #2286 by @app/zoomote2)
+- Close lint coverage and knip hygiene gaps (PR #2280 by @app/zoomote2)
+- Sweep dead locale keys behind an AST gate (PR #2263 by @myk1yt)
+- Remove dead CSS classes from the global stylesheet (PR #2251 by @myk1yt)
+
+### Dependencies and Maintenance
+
+- Update @tanstack/react-query to v5.105.0 (PR #2180 by @app/renovate)
+- Update ignore to v7.0.14 (PR #2181 by @app/renovate)
+- Update posthog-js to v1.440.0 (PR #2182 by @app/renovate)
+- Update posthog-node to v5.57.2 (PR #2183 by @app/renovate)
+- Update GitHub Actions (PR #2186 by @app/renovate)
+- Update qs to v6.16.1 [security] (PR #2214 by @app/renovate)
+
+### Housekeeping
+
+- Merge the **previous v3.94.0 release preparation** after its publication; this is prior-release housekeeping, not a v3.96.0 feature (PR #2272 by @app/zoomote2)
+
+## [3.94.0]
+
+- ✨ **Broader model and provider support:** Use Claude Haiku 5.5 through Anthropic, send images to compatible VS Code LM models, tune temperature for OpenCode Go Responses models, and cancel requests cleanly across more providers.
+- 🔐 **More flexible MCP OAuth:** Configure static OAuth client settings, use custom callback paths, discover authentication details from `WWW-Authenticate`, and see callback failures before retrying.
+- 🧭 **Smoother chats and long sessions:** Rename tasks in history, drag files into chat without holding Shift, reduce memory retained during long sessions, and keep subtask links and replaced webviews stable.
+
+### Broader Model and Provider Support
+
+- Add Claude Haiku 5.5 to the Anthropic provider (#2208 by @app/zoomote2, PR #2212 by @app/zoomote2)
+- Add runtime image input support to VS Code language models (PR #2159 by @simurg79)
+- Add image input conversion and shim data parts for VS Code language models (PR #2196 by @simurg79)
+- Update VS Code language model metadata and regression tests (PR #2255 by @simurg79)
+- Add opt-in temperature support for OpenCode Go Responses models (#2055 by @AntzCode, PR #2160 by @AntzCode)
+- Add abort-signal support for Anthropic, Anthropic Vertex, xAI, and MiniMax (PR #1293 by @easonLiangWorldedtech)
+- Add abort-signal support for VS Code language models (PR #1300 by @easonLiangWorldedtech)
+- Add abort-signal support for Gemini, Mistral, and LiteLLM (PR #1303 by @easonLiangWorldedtech)
+- Add ensureModelFetched to the six catalog providers (PR #2191 by @p12tic)
+- Resolve the CLI model ID through provider definitions (PR #2192 by @p12tic)
+- Count compatible cache reads for OpenAI (#1591 by @GeenccMustafa, PR #1662 by @PierrunoYT)
+
+### More Flexible MCP OAuth
+
+- Add static OAuth client settings for MCP servers (#2096 by @SoccerField24x7, PR #2129 by @SoccerField24x7)
+- Support custom MCP OAuth callback paths and WWW-Authenticate discovery (#2218 by @sdbrother0, PR #2219 by @sdbrother0)
+- Report MCP OAuth callback failures before retrying (#2187 by @SoccerField24x7, PR #2238 by @SoccerField24x7)
+
+### Smoother Chats and Long Sessions
+
+- Rename tasks in history (#2112 by @designPrj, PR #2122 by @designPrj)
+- Allow dragging files into the chat input without holding Shift (#2139 by @juneleung, PR #2184 by @app/zoomote2)
+- Reduce chat memory retained during long sessions (PR #2217 by @app/zoomote2)
+- Preserve subtask link identities (PR #2228 by @simurg79)
+- Dispose view listeners and ignore stale views when the webview is replaced (#2205 by @edelauna, PR #2213 by @app/zoomote2)
+- Replace dispatch lock booleans with DispatchState (#374 by @edelauna, PR #2198 by @edelauna)
+- Treat apiConfiguration as always defined in the webview (PR #2234 by @p12tic)
+
+### Testing and Repository Automation
+
+- Use the real VS Code toolkit in Playwright visual baselines (#2105 by @edelauna, PR #2163 by @app/zoomote2)
+- Fix five webview visual tests that failed on every pull request (#2206 by @edelauna, PR #2209 by @app/zoomote2)
+- Link review gate Details to the workflow run (PR #2204 by @app/zoomote2)
+- Move the release kickoff to 12pm EST (PR #2190 by @app/zoomote2)
+
+### Dependencies and Maintenance
+
+- Update build, lint, and test tooling (PR #2101 by @app/renovate)
+- Update AI SDK core and providers (PR #2103 by @app/renovate)
+- Update @modelcontextprotocol/sdk to v1.32.0 [security] (PR #2131 by @app/renovate)
+- Update @next/eslint-plugin-next to v15.5.28 (PR #2132 by @app/renovate)
+- Update @types/node (PR #2135 by @app/renovate)
+- Update esbuild-wasm to v0.28.2 (PR #2137 by @app/renovate)
+- Update undici to v6.29.1 [security] (PR #2169 by @app/renovate)
+
+### Housekeeping
+
+- Merge the **previous v3.92.0 release preparation** after its publication; this is prior-release housekeeping, not a v3.94.0 feature (PR #2166 by @taltas)
+
+## [3.92.0]
+
+- ✨ **Faster model choice and stronger model support:** Switch models from the chat composer. Use Claude Haiku 5.5 on Amazon Bedrock, get more accurate Kimi K3 capabilities on OpenRouter, and use corrected Gemini 4 Argon limits on Vercel AI Gateway.
+- 🧭 **More reliable terminal, editing, chat, and remote workflows:** Collapse command output by default when you choose, get clearer editing failures, keep reasoning and API rows visible, and avoid startup and proxy issues in remote workspaces.
+- 🔌 **Expanded MCP marketplace:** Connect Zoo Code to AnySearch, Mailtea, and Tradehand through the MCP marketplace.
+
+### Faster Model Choice and Stronger Model Support
+
+- Add an inline model selector to the chat composer (#1502 by @daewoongoh, PR #2034 by @daewoongoh)
+- Add Claude Haiku 5.5 to the Amazon Bedrock model catalog (PR #2100 by @app/zoomote)
+- Correct Kimi K3 capabilities and reasoning effort on OpenRouter (#1316 by @CodeCruncher88, PR #1325 by @easonLiangWorldedtech)
+- Clamp Gemini 4 Argon to Google's limits on Vercel AI Gateway (PR #2073 by @taltas)
+
+### Terminal, Editing, Chat, and Remote Reliability
+
+- Add abort-signal support to the native Ollama provider (#404 by @Fuzzillogic, PR #1299 by @easonLiangWorldedtech)
+- Fix Destructive Command Guard startup errors in remote workspaces (#1603 by @atoomnetmarc, #1770 by @DaubnerF, PR #1639 by @PierrunoYT)
+- Route the Bedrock code-index embedder through the system proxy (#1772 by @LouisClt, PR #1773 by @LouisClt)
+- Require HTTPS for custom Google Gemini base URLs while allowing loopback HTTP (PR #2033 by @easonLiangWorldedtech)
+- Add a setting to collapse terminal command output by default (#605 by @AmitTzah, PR #2042 by @bigyao25)
+- Report all apply-diff failures with clearer diagnostics (PR #2053 by @simurg79)
+- Keep reasoning and API request rows visible after batched reads (#2061 by @danGO-79, PR #2126 by @PierrunoYT)
+
+### Expanded MCP Marketplace
+
+- Add AnySearch to the MCP marketplace (#1956 by @hieutran0413, PR #1955 by @hieutran0413)
+- Add Mailtea to the MCP marketplace (#2140 by @davepoon, PR #1869 by @davepoon)
+- Add Tradehand to the MCP marketplace (#2121 by @Blakefolgado, PR #2123 by @Blakefolgado)
+
+### Task Lifecycle Reliability
+
+- Add run-state divergence comparison and metrics (RSK-05) (#1795 by @edelauna, PR #2047 by @edelauna)
+- Add the run-state turn sub-machine (RSK-09) (#1800 by @edelauna, PR #2127 by @edelauna)
+- Route task latch and initialization writes through run-state events (RSK-06) (#1796 by @edelauna, PR #2128 by @edelauna)
+- Make Task.create share its startup path and promise with Task.run (#2145 by @edelauna, PR #2146 by @app/zoomote)
+
+### Testing, Performance, and Repository Automation
+
+- Enable Knip production analysis and remove dead code (#519 by @edelauna, PR #527 by @edelauna)
+- Add a trusted evaluation fixture runner and execution traces (#1896 by @edelauna, PR #1909 by @edelauna)
+- Keep the has-conflicts label while GitHub recomputes mergeability (#2045 by @edelauna, PR #2048 by @app/zoomote)
+- Refresh fork PR review-state labels after reviews (#2046 by @edelauna, PR #2049 by @app/zoomote)
+- Add weekly release kickoff automation with maintainer rotation (PR #2075 by @app/zoomote)
+- Base stale PR timing on author activity instead of bot activity (#2076 by @edelauna, PR #2077 by @app/zoomote)
+- Stabilize restart-persistence E2E coverage and improve task-message read errors (#2078 by @edelauna, PR #2080 by @app/zoomote)
+- Prevent the review-state label workflow from listening to itself (#2086 by @edelauna, PR #2088 by @app/zoomote)
+- Freeze review-state labels while GitHub computes mergeability (#2089 by @edelauna, PR #2091 by @app/zoomote)
+- Speed up lint and type checks with caching and staged-only pre-commit lint (#2090 by @edelauna, PR #2092 by @app/zoomote)
+- Keep conflict status separate from review-state turn labels (part of #2089 by @edelauna, PR #2102 by @app/zoomote)
+- Dispatch fork review follow-up using the correct repository metadata (#2133 by @edelauna, PR #2134 by @app/zoomote)
+
+### Dependencies and Maintenance
+
+- Update build, lint, and test tooling (PR #804 by @app/renovate)
+- Update KaTeX to v0.18 (PR #1975 by @app/renovate)
+- Update simple-git to v4 (PR #1976 by @app/renovate)
+- Update Zod to v4 (PR #2029 by @app/renovate)
+- Pin dependencies (PR #2035 by @app/renovate)
+- Update AI SDK core and providers (PR #2071 by @app/renovate)
+- Update @changesets/cli to v2.31.1 (PR #2081 by @app/renovate)
+- Pin dependencies after provider updates (PR #2087 by @app/renovate)
+- Update @eslint/js to v9.39.5 (PR #2094 by @app/renovate)
+- Refresh the lockfile (PR #2097 by @app/renovate)
+
+### Housekeeping
+
+- Merge the **previous v3.90.0 release preparation** after its publication; this is prior-release housekeeping, not a v3.92.0 feature (PR #2074 by @JamesRobert20)
+
+## [3.90.0]
+
+- ✨ **Providers and models:** GitHub Copilot is now a provider: sign in and Zoo Code loads your Copilot models. IO Intelligence is a provider with its own API key. Gemini 4 Argon is on Gemini and Vertex. GPT-6 Luna is on OpenCode Go. Gemini 4 Argon and GPT-6 Luna are on Zoo Gateway as well.
+- 🧭 **Tool execution:** Repeating the same tool call gets a warning, then Zoo Code stops that loop. Disabling `attempt_completion` no longer leaves a task unable to finish. Queued messages run the same command-protection checks as commands you send directly.
+- ⚡ **Reasoning and streaming:** Anthropic adaptive thinking shows in chat, and thinking tokens are counted. The R1 toggle keeps reasoning from llama.cpp, Ollama, and LM Studio. Codex keeps encrypted reasoning with the summary you see. VS Code language-model streams use guarded recovery when a stream fails.
+
+### Providers and Models
+
+- Add a GitHub Copilot provider with sign-in and live model capabilities (#1971 by @KarthickMahalingam, PR #1969 by @KarthickMahalingam)
+- Add the IO Intelligence provider (PR #1758 by @smiraldr)
+- Add Gemini 4 Argon to the Gemini and Vertex AI providers (PR #2043 by @app/zoomote)
+- Add GPT-6 Luna support for OpenCode Go (#1979 by @AntzCode, PR #2003 by @AntzCode)
+- Port six Copilot model entries to the VS Code language model provider (PR #2032 by @simurg79)
+- Complete the Copilot model port with safe input ceilings (PR #2052 by @simurg79)
+- Always send the OpenCode Go session header from a per-instance session id (#1511 by @404CN, PR #1710 by @myk1yt)
+- Show sane defaults for custom OpenAI-compatible models (#1866 by @p12tic, PR #1848 by @p12tic)
+- Fetch model lists through the ApiHandler interface (PR #1906 by @p12tic)
+
+### Safer Tool Execution
+
+- Add tiered tool-repetition detection with a soft warning and a hard stop (#771 by @p12tic, PR #1829 by @p12tic)
+- Validate tools against the request's policy snapshot instead of live settings (#1642 by @DaubnerF, PR #1749 by @DaubnerF)
+- Keep attempt completion available when it is listed in disabled tools (#1640 by @DaubnerF, PR #1751 by @DaubnerF)
+- Apply command protection checks when draining queued messages (#1170 by @edelauna, PR #1699 by @myk1yt)
+- Scope tool state to each tool call (#373 by @edelauna, PR #2015 by @edelauna)
+- Warn that apply_diff search blocks must be whole lines (#868 by @lowlight-ua, PR #1712 by @myk1yt)
+- Discover skills inside a symlinked container directory (#1842 by @p12tic, PR #1843 by @p12tic)
+
+### Reasoning and Streaming
+
+- Surface adaptive thinking display and thinking tokens for Anthropic models (#1326 by @easonLiangWorldedtech, PR #1327 by @easonLiangWorldedtech)
+- Preserve reasoning for local OpenAI-compatible models with the R1 toggle (#1118 by @ch405canova-sudo, PR #1119 by @ch405canova-sudo)
+- Preserve encrypted Codex reasoning alongside visible summaries (PR #1966 by @WebMad)
+- Integrate guarded recovery into VS Code language-model streaming (PR #1608 by @simurg79)
+- Abort in-flight OpenAI Codex requests (PR #1290 by @easonLiangWorldedtech)
+- Resolve shared AI SDK tool-call deduplication and error handling gaps (PR #799 by @easonLiangWorldedtech)
+
+### Task Lifecycle and Maintenance
+
+- Add the run-state field, write helpers, and projection (RSK-04) (#1794 by @edelauna, PR #1985 by @edelauna)
+- Decode documents from required buffers (PR #2002 by @WebMad)
+- Remove redundant captureException calls that double-count errors (PR #1702 by @myk1yt)
+- Write contributor docs and templates in Simplified Technical English (#1986 by @zoomote, PR #1987 by @app/zoomote)
+- Add a typed-test checklist to the ESLint suppressions guidance (#1419 by @coderabbitai, PR #1420 by @easonLiangWorldedtech)
+- Key the label-review workflow concurrency group per pull request (#1707 by @zoomote, PR #1739 by @app/zoomote)
+- Keep a pull request awaiting the author when a third party re-requests review (#2026 by @edelauna, PR #2027 by @app/zoomote)
+- Keep the has-conflicts label when mergeability is unknown (#2025 by @edelauna, PR #2028 by @app/zoomote)
+- Turn off unused-variable linting in src and remove dead code (PR #2038 by @app/zoomote)
+
+### Dependencies
+
+- Update undici to v6.28.1 (PR #1874 by @app/renovate)
+- Update axios to v1.20.0 (PR #1875 by @app/renovate)
+- Update shell-quote to v1.11.0 (PR #1973 by @app/renovate)
+- Update @modelcontextprotocol/sdk to v1.31.0 (PR #1974 by @app/renovate)
+- Update @ai-sdk/openai-compatible to v3 (PR #1899 by @app/renovate)
+- Update ai to v7 (PR #1907 by @app/renovate)
+- Update pretty-bytes to v7.2.0 (PR #1880 by @app/renovate)
+- Update react-i18next to v15.7.4 (PR #1887 by @app/renovate)
+
+### Housekeeping
+
+- Merge the **previous v3.88.0 release preparation** after its publication; this is prior-release housekeeping, not a v3.90.0 feature (PR #1980 by @edelauna)
+
+## [3.88.0]
+
+- ✨ **Provider and model support:** Use Grok Build and improved custom-model support. This release also fixes Bedrock model limits and sends the Codex verbosity setting.
+- 🧭 **Task reliability:** This release fixes cancellation handling, tool-turn continuation, and task-message saving.
+- ⚡ **Faster editing and chat:** File writes no longer use artificial delays by default. Chat messages carry less file data, and code actions reach the last active chat.
+
+### Provider and Model Support
+
+- Add Grok Build model metadata for xAI (#407 by @edelauna, PR #1687 by @myk1yt)
+- Honor custom model IDs for OpenAI-compatible providers (#1845 by @p12tic, PR #1846 by @p12tic)
+- Update OpenAI sane-default parameter values for custom models (#1845 by @p12tic, PR #1847 by @p12tic)
+- Add an `openAiStrictToolSchemas` setting for OpenAI-compatible gateways (#1827 by @easonLiangWorldedtech, PR #1828 by @easonLiangWorldedtech)
+- Send the Codex verbosity setting in requests (#1958 by @WebMad, PR #1977 by @tosinxt)
+- Expose the Opus 5.5 output token limit on Bedrock (PR #1903 by @PierrunoYT)
+- Resolve custom ARN capabilities from the underlying Bedrock model (#1968 by @kw-bivanov, PR #1970 by @kw-bivanov)
+
+### Task Reliability
+
+- Recover completed tool-turn continuation (#1883 by @jaszhix, PR #1884 by @jaszhix)
+- Make task-message saving stage-independent and finalize open partial tool asks (#1933 by @easonLiangWorldedtech, PR #1927 by @easonLiangWorldedtech)
+- Check abort before an ask row posts (#1803 by @edelauna, PR #1895 by @edelauna)
+- Add shared abort-signal cancellation-scope helpers (PR #1651 by @easonLiangWorldedtech)
+- Forward the task abort signal in OpenAI and LM Studio handlers (#1450 by @allo-, PR #1686 by @myk1yt)
+- Fix permanent DeepSeek and OpenAI request failures from lone UTF-16 surrogates in task history (#461 by @yoloseeyou, PR #1831 by @app/zoomote)
+- Reject unsupported MIME types in image blocks (PR #1961 by @WebMad)
+
+### Faster Editing and Chat
+
+- Remove artificial write delays by default (part of #1375) (PR #1381 by @easonLiangWorldedtech)
+- Omit `originalContent` from webview messages and fetch it on demand (#1885 by @daewoongoh, PR #1943 by @daewoongoh)
+- Route code actions to the last active chat (#1944 by @WebMad, PR #1946 by @WebMad)
+- Preserve Unicode when clipping file lines (PR #1960 by @WebMad)
+- Keep the streamed read path empty until content is available (PR #1962 by @WebMad)
+
+### Safety, Code Index, and Maintenance
+
+- Add blanket auto-deny for unapproved commands in hands-free mode (#1569 by @DaubnerF, PR #1760 by @DaubnerF)
+- Remove automatic startup embedder validation (PR #1879 by @WebMad)
+- Refresh code-index status routing on workspace-folder changes (#1857 by @WebMad, PR #1957 by @tosinxt)
+- Parse MCP tool names with double underscores in server names (#1731 by @myk1yt, PR #1737 by @myk1yt)
+- Add the pure run-state kernel module (RSK-01) (#1791 by @edelauna, PR #1942 by @edelauna)
+- Remove the dead Task.isPaused field (RSK-12) (#1793 by @edelauna, PR #1894 by @edelauna)
+- Disable extensions when launching the Extension Host for debugging (#1859 by @daewoongoh, PR #1860 by @daewoongoh)
+- Revert the `apply_diff` line-number prompt guidance (PR #1908 by @app/zoomote)
+- Add packages/types to changed-code mutation testing (#1892 by @edelauna, PR #1893 by @app/zoomote)
+- Wait for the resolved context window in the visual chat scenario (PR #1941 by @p12tic)
+- Remove the stray tab before the Tool Use Guidelines heading (#1415 by @daewoongoh, PR #1440 by @easonLiangWorldedtech)
+- Update posthog-js to v1.435.3 (PR #1586 by @app/renovate)
+- Update posthog-node to v5.55.0 (PR #1587 by @app/renovate)
+- Merge the **previous v3.86.0 release preparation** after its publication; this is prior-release housekeeping, not a v3.88.0 feature (PR #1897 by @taltas)
+
+## [3.86.0]
+
+- ✨ **New model support:** Use GPT-6.1 Sol, get the corrected Claude Opus 5.5 output budget, and select DeepSeek V4.1 Flash on OpenCode Go.
+- 🧭 **Reliable task aborts and interruptions:** Preserve the first abort reason, reset stream-abort state for each request, and stop interrupted tasks from replaying rejected subtasks.
+- 🛠️ **Dependable tools, prompts, and UI streaming:** Keep streamed tool arguments intact, enforce MCP tool policy, prevent invented line numbers, and smooth chat updates.
+
+### Model Support
+
+- Add GPT-6.1 Sol support for OpenAI (#1863 by @WebMad, PR #1864 by @WebMad)
+- Correct the Claude Opus 5.5 output budget (#1853 by @jaszhix, PR #1854 by @jaszhix)
+- Add DeepSeek V4.1 Flash metadata for OpenCode Go (#1648 by @carloslato, PR #1659 by @PierrunoYT)
+
+### Task Reliability
+
+- Preserve the first abort reason when a task stops (#1802 by @edelauna, PR #1811 by @edelauna)
+- Reset stream-abort state for each API request (#1801 by @edelauna, PR #1812 by @edelauna)
+- Prevent interrupted tasks from replaying rejected subtasks (#1714 by @huankimtran, PR #1726 by @edelauna)
+
+### Tools, Prompts, and Streaming
+
+- Preserve streamed native tool-call arguments across partial chunks (#695 by @awschmeder, PR #700 by @awschmeder)
+- Truncate VS Code LM tool results safely within the context window (PR #1606 by @simurg79)
+- Validate native MCP tool calls through the shared tool-policy layer (#1646 by @DaubnerF, PR #1724 by @DaubnerF)
+- Prevent invented line numbers in `apply_diff` prompts (PR #641 by @faitno)
+- Warn against including line numbers in `search_replace`, `edit_file`, and `read_file` inputs (#716 by @edelauna, PR #1685 by @myk1yt)
+- Batch repeated tool preambles in the chat UI (#1656 by @petersjostrom, PR #1658 by @PierrunoYT)
+- Avoid flushing throttled UI state for partial say messages (#1851 by @daewoongoh, PR #1852 by @daewoongoh)
+- Keep markdown-sourced open-file requests inside the workspace (PR #1762 by @easonLiangWorldedtech)
+- Use `127.0.0.1` for the development server to avoid IPv6 localhost resolution issues (#1588 by @hnbdr, PR #1589 by @hnbdr)
+
+### Code Index and Maintenance
+
+- Introduce workspace scopes behind the code-index registry (PR #1766 by @WebMad)
+- Add code-index feature scopes and centralize status subscriptions (PR #1768 by @WebMad)
+- Centralize code-index workspace scopes and enablement (PR #1778 by @WebMad)
+- Use immutable code-index configuration snapshots (#1788 by @WebMad, PR #1815 by @WebMad)
+- Separate code-index service factories and embedder validation (#1816 by @WebMad, PR #1818 by @WebMad)
+- Extract code-index scan execution without changing behavior (#1819 by @WebMad, PR #1834 by @WebMad)
+- Extract code-index single-file preparation (PR #1836 by @WebMad)
+- Update `lru-cache` to 11.5.3 (PR #1583 by @app/renovate)
+- Update Mocha to 11.8.0 (PR #1585 by @app/renovate)
+- Document P1 persisted ownership and the run-state kernel target architecture (PR #1706 by @app/zoomote)
+- Add a community-approved label for community code approvals (#1872 by @edelauna, PR #1873 by @app/zoomote)
+- Merge the **previous v3.84.0 release preparation** after its publication; this is prior-release housekeeping, not a v3.86.0 feature (PR #1810 by @taltas)
+
+## [3.84.0]
+
+- ✨ **New SOTA models added:** Use GPT-6 Sol, GPT-6 Luna, and Claude Opus 5.5 across supported providers.
+- 🧭 **More reliable tasks and subtasks:** Keep delegated modes isolated, preserve subtask links after repeated stops, and protect orchestrator settings when slash commands switch modes.
+- 🛠️ **More dependable terminal, provider, and code-search behavior:** Improve terminal behavior across Windows and non-English environments, strengthen provider responses and cancellation, and make code search use the correct workspace more consistently.
+
+### Minor Changes
+
+- Add GPT-6 Sol and GPT-6 Luna to OpenAI model catalogs (PR #1755 by @app/zoomote)
+- Add Claude Opus 5.5 across supported model providers (PR #1756 by @app/zoomote)
+- Correct the Vertex Claude Opus 5.5 maximum output limit to 128K tokens (PR #1777 by @wrsfmss)
+- Report Amazon Bedrock output truncation and expose model token limits (#1668 by @LouisClt, PR #1718 by @PierrunoYT)
+- Sanitize lone UTF-16 surrogates in VS Code LM text and tool input (PR #1605 by @simurg79)
+- Clear stale native tool-call arguments when finalization fails (#1221 by @canblmz1, PR #1634 by @canblmz1)
+- Preserve concurrent MCP settings when the settings file is first created (#1371 by @pajitosingh, PR #1380 by @easonLiangWorldedtech)
+- Use the canonical default model for the native OpenAI provider (#992 by @WebMad, PR #1627 by @JunyongParkDev)
+- Propagate caller cancellation into dynamic model-catalog fetches (#1615 by @DaubnerF, PR #1683 by @DaubnerF)
+- Inherit the host UTF-8 locale in terminals instead of forcing `en_US.UTF-8` (#1084 by @scottdk, PR #1713 by @hebulin)
+- Prevent Inline Terminal from falling back to `cmd.exe` incorrectly on Windows (#705 by @myk1yt, PR #1673 by @xcloudx01)
+- Report the shell that actually runs commands under Inline Terminal (#1568 by @DaubnerF, PR #1682 by @DaubnerF)
+- Search the task workspace instead of the active editor workspace in codebase search (PR #1629 by @WebMad)
+- Initialize external code-index task managers before search begins (#1722 by @WebMad, PR #1725 by @WebMad)
+- Align codebase-search readiness checks across mode filters (PR #1630 by @WebMad)
+- Keep delegated child modes isolated from their parent task (#1632 by @robert-shade, PR #1637 by @PierrunoYT)
+- Prevent slash-command mode frontmatter from overwriting the orchestrator task mode (#1776 by @edelauna, PR #1784 by @edelauna)
+- Preserve parent and child task links after repeated Stop actions (#1676 by @jaszhix, PR #1678 by @jaszhix)
+- Stop task-history updates from writing the entire history to global state (#1542 by @edelauna, PR #1664 by @PierrunoYT)
+- Add a guarded VS Code LM tool-call recovery parser and normalized schema conversion (PR #1188 by @simurg79)
+- Stabilize restart conversation-history E2E coverage with polling (#1641 by @DaubnerF, PR #1663 by @PierrunoYT)
+- Update Vitest to 4.1.11 for security fixes (PR #1582 by @app/renovate)
+- Reduce Windows CI cold-start time (PR #1654 by @app/zoomote)
+- Mask the context-token counter in Electron sidebar snapshots (#1679 by @edelauna, PR #1680 by @edelauna)
+- Add scope-boundary guidance to CodeRabbit global path instructions (PR #1757 by @app/zoomote)
+- Allow non-organization members to interact with CodeRabbit chat (PR #1775 by @app/zoomote)
+- Isolate workflow configuration tests from the Turbo cache (#1722 by @WebMad, PR #1782 by @edelauna)
+- Add the task-lifecycle verification gap report and remediation blocks (PR #1626 by @app/zoomote)
+- Add the stable release documentation PR step to the release workflow (PR #1786 by @taltas)
+- Update the weekly release-reminder rotation (#1698 by @app/zoomote, PR #1700 by @app/zoomote)
+- Merge the v3.82.2 release preparation state into `main` (PR #1677 by @edelauna)
+
+## [3.82.2]
+
+### Patch Changes
+
+- Prevent unavailable tools from appearing in system prompts (#505 by @DScoNOIZ, #1240 by @JunyongParkDev, PR #1505 by @DaubnerF)
+- Fix DeepSeek Flash image input by adding the new deepseek-flash model ID (PR #1618 by @app/zoomote)
+- Fix token usage tracking for Grok and xAI-compatible endpoints whose domains contain "x.ai" (#1483 by @BambinoSK, PR #1484 by @BambinoSK)
+- Apply the configured reasoning effort consistently across OpenAI-compatible requests (#993 by @Gringo675, PR #1604 by @JunyongParkDev)
+- Preserve the configured LiteLLM model ID in the model picker (#1367 by @easonLiangWorldedtech, PR #1368 by @easonLiangWorldedtech)
+- Fix delegated subtasks reading the parent mode in environment details and tool validation (#1623 by @edelauna, PR #1625 by @edelauna)
+- Add a file version token to the guarded-write path to prevent stale overwrites (PR #1383 by @easonLiangWorldedtech)
+- Extract the code-index manager registry for clearer ownership (PR #1622 by @WebMad)
+- Route Roomote pull requests through the CodeRabbit review path (PR #1598 by @app/zoomote)
+- Make mutation-testing findings advisory instead of blocking (PR #1610 by @app/zoomote)
+- Group mutation warnings by source location to remove duplicate warnings (PR #1619 by @app/zoomote)
+- Skip mutation testing while pull requests are in draft (PR #1645 by @app/zoomote)
+- Scope the mutation diff against the exact merge base so unrelated changes on main stop inflating the scope (PR #1655 by @app/zoomote)
+- Model test bundle dependencies in Turbo so caching stays correct (#114 by @edelauna, PR #1611 by @app/zoomote)
+- Separate extension unit tests from bundle smoke tests (PR #1614 by @app/zoomote)
+- Move extension source coverage to cacheable test lanes (#118 by @edelauna, PR #1620 by @app/zoomote)
+- Cache extension coverage by ownership lanes (#115 by @edelauna, PR #1631 by @app/zoomote)
+- Keep coverage caches valid when only verification scripts change (PR #1649 by @app/zoomote)
+- Union ownership-lane coverage reports before uploading to Codecov (#1647 by @DaubnerF, PR #1650 by @app/zoomote)
+- Validate coverage lanes dynamically in the merge queue (PR #1644 by @app/zoomote)
+- Stabilize the accessibility contrast audit during theme changes (#1612 by @edelauna, PR #1613 by @app/zoomote)
+- Make CodeRabbit completeness checks advisory (PR #1621 by @app/zoomote)
+
+## [3.82.1]
+
+### Patch Changes
+
+- Fix task history entries disappearing when users reopen a task (#1279 by @jiangbing321, PR #1319 by @app/zoomote)
+- Fix task history entries disappearing when users restart after a task completes (#1453 by @zoomote, PR #1452 by @app/zoomote)
+- Fix tasks stalling when interrupted subtasks resume (#1468 by @zoomote, PR #1470 by @app/zoomote)
+- Fix nested subtask tool calls stalling mid-task (#921 by @easonLiangWorldedtech, PR #1494 by @app/zoomote)
+- Fix reasoning models stopping their thinking after a model selection change (#1348 by @zoomote, PR #1349 by @app/zoomote)
+- Fix provider settings requests contacting model services that the user did not select (#1424 by @zoomote, PR #1425 by @app/zoomote)
+- Fix MCP OAuth registration failing for servers that advertise unsupported grant types (#1531 by @edelauna, PR #1532 by @app/zoomote)
+- Fix commits failing after users interrupt mutation tests (#1514 by @easonLiangWorldedtech, PR #1525 by @app/zoomote)
+- Fix the OpenCode Go context meter showing incorrect limits (PR #1428 by @app/zoomote)
+- Fix NanoGPT requests dropping optional tool parameters (PR #1590 by @huggix)
+- Ignore blank or missing follow-up suggestion answers in the webview (#1226 by @andreluko, PR #1286 by @easonLiangWorldedtech)
+- Finish the canonical provider identifier audit across providers (#944 by @WebMad, PR #1493 by @WebMad)
+- Add test coverage for code-index and tools lines left uncovered by #1297 (PR #1317 by @easonLiangWorldedtech)
+- Add an LM Studio reasoning_content E2E guard (#1075 by @marunguy, PR #1322 by @easonLiangWorldedtech)
+- Refresh pull-request review labels after base updates (PR #1584 by @app/zoomote)
+- Bump GitHub Actions to node24 runtimes to clear Node 20 deprecation warnings (PR #1534 by @app/zoomote)
+- Refine CodeRabbit review checks (PR #1571 by @app/zoomote)
+- Clarify CodeRabbit approval checks (PR #1577 by @app/zoomote)
+- Update mammoth to v1.12.2 (PR #1472 by @app/renovate)
+- Update globals to v16.5.0 (PR #1474 by @app/renovate)
+- Update i18next to v25.10.10 (PR #1475 by @app/renovate)
+- Update ink to v6.8.0 (PR #1477 by @app/renovate)
+
+## [3.82.0]
+
+- 🔑 **Use your Zoo Gateway API key anywhere** — bring it to any OpenAI-compatible client or workflow: https://zoocode.dev/models
+- 🎁 **Free model access for a limited time** — get free access to MiniMax-M3 through Zoo Gateway.
+- ✨ **Brand-new models** — GPT-6 Astra and Claude Fable 5.1 are now available.
+
+### Minor Changes
+
+- Add verified GPT-6 Astra support across providers (PR #1506 by @app/zoomote)
+- Add Claude Fable 5.1 support (#1507 by @navedmerchant, PR #1508 by @navedmerchant)
+- Add DeepSeek V4 Flash Vision Experimental support to DeepSeek AI (PR #1438 by @PipeYume)
+- Complete DeepSeek V4 Flash Vision Experimental support with verified native metadata, Fireworks availability, image preservation, and reasoning controls (PR #1488 by @app/zoomote)
+- Let users add custom request fields for OpenAI-compatible providers (#1104 by @grade1000, PR #1350 by @app/zoomote)
+- Add abort-signal support to Amazon Bedrock prompt completion and message creation (PR #1292 by @easonLiangWorldedtech)
+- Add an API cancellation helper and regression coverage for prompt-completion options (PR #1288 by @easonLiangWorldedtech)
+- Route GPT-5.6 Luna through the Responses API for OpenCode Go (#1431 by @AntzCode, PR #1443 by @AntzCode)
+- Prevent OpenCode Go requests from failing when a session header is unavailable (PR #1512 by @app/zoomote)
+- Make Gemini CLI handler routing explicit and prevent provider misrouting (#1029 by @WebMad, PR #1442 by @enestunc10)
+- Preserve provider reasoning order by yielding reasoning chunks before content (#1461 by @daewoongoh, PR #1462 by @daewoongoh)
+- Keep approval controls visible while users scroll through chat (#1447 by @app/zoomote, PR #1448 by @app/zoomote)
+- Keep the child-task view open during extension-state updates (#1456 by @app/zoomote, PR #1458 by @app/zoomote)
+- Prevent Chat and History labels from clipping at narrow widths (#1444 by @app/zoomote, PR #1445 by @app/zoomote)
+- Keep provider-profile actions accessible within narrow settings layouts (#1476 by @DiscantX, PR #1515 by @app/zoomote)
+- Remove obsolete cloud-account lifecycle listeners (PR #1353 by @app/zoomote)
+- Share the canonical provider-identifier ESLint rule across packages (PR #1421 by @WebMad)
+- Add Extension Host visual-regression coverage (#1358 by @app/zoomote, PR #1426 by @app/zoomote)
+- Merge the v3.80.1 release preparation state into `main` (PR #1432 by @edelauna)
+- Configure CodeRabbit to perform adversarial pull-request reviews (PR #1433 by @edelauna)
+- Stabilize restored-subtask approval coverage in Extension Host E2E tests (PR #1434 by @app/zoomote)
+- Run CodeRabbit only after required CI checks complete (PR #1437 by @app/zoomote)
+- Capture typed extension-host messages in Story Gallery fixtures (#517 by @edelauna, PR #1446 by @app/zoomote)
+- Prevent mocked E2E tests from timing out on streaming previews (PR #1449 by @app/zoomote)
+- Remove the unused nightly-extension path from CI (PR #1454 by @app/zoomote)
+- Allow reviewed pull requests from forks to enter the merge queue (PR #1455 by @app/zoomote)
+- Ensure CodeRabbit reviews updated commits on label-opted pull requests (PR #1457 by @app/zoomote)
+- Refresh pull-request labels after CI completes (PR #1467 by @app/zoomote)
+- Allow Renovate updates to trigger CI validation (PR #1473 by @app/zoomote)
+- Add model checking for concurrent task-lifecycle transitions (PR #1478 by @app/zoomote)
+- Require changed-code mutation tests before review (PR #1479 by @app/zoomote)
+- Ground CodeRabbit reviews with current web-search context (PR #1490 by @app/zoomote)
+- Fix the mutation gate for both stale and current pull requests (#1498 by @edelauna, PR #1499 by @app/zoomote)
+- Refresh pull-request review labels after automated reviews and base conflicts (PR #1509 by @app/zoomote)
+- Refresh review state for pull requests from forks after automated review (PR #1510 by @app/zoomote)
+- Prevent task cleanup from producing unit-test teardown errors (#1526 by @app/zoomote, PR #1527 by @app/zoomote)
+
+## [3.80.1]
+
+🤖 Try GLM-5.3-Flash and Gemini 3.7 Flash at 50% Discount for 2 Weeks and MiniMax M3 completely FREE for users with a balance on the new Zoo Gateway. https://zoocode.dev/models
+
+### Patch Changes
+
+- Add GLM-5.3-Flash support to Z AI (PR #1430 by @app/zoomote)
+- Restore subtask approval requests when users return to a parent task (#1223 by @martin-rueegg, PR #1320 by @app/zoomote)
+- Fix Vertex Gemini 3.7 requests that fail after tools return empty output (PR #1250 by @app/zoomote)
+- Fix terminal startup failures that leave commands unresolved (PR #1351 by @app/zoomote)
+- Fix background service failures that surface as unhandled rejections (PR #1352 by @app/zoomote)
+- Keep rendered content legible across IDE themes (PR #1344 by @app/zoomote)
+- Fix announcement links opening twice in the VS Code webview (PR #1432 by @edelauna)
+
+## [3.80.0]
+
+### Minor Changes
+
+- Add separate Read and Write allowlists so users can restrict file operations to approved paths (#1273 by @nh2, PR #1274 by @nh2)
+- Add official GLM 5.3 support to the Z.ai API (PR #1284 by @app/zoomote)
+- Add Gemini 3.5 Flash Lite and Gemini 3.1 Flash Lite to the Gemini API provider (#1251 by @MrMody0, PR #1334 by @easonLiangWorldedtech)
+- Prevent webview gray screens and out-of-memory failures by throttling extension-state pushes (#629 by @edelauna, PR #1078 by @JunyongParkDev)
+- Recover stale delegated child tasks after an extension restart (#1100 by @aniruddhabag3, PR #1210 by @edelauna)
+- Replace the shared task-history index with atomic per-task merges to prevent lost or corrupted history (#1231 by @martin-rueegg, PR #1261 by @edelauna)
+- Mark interrupted tool calls as errors in persisted task history so resumed conversations remain consistent (#1283 by @martin-rueegg, PR #1323 by @easonLiangWorldedtech)
+- Complete OpenAI Codex prompts over the streaming transport instead of waiting indefinitely (#1242 by @Rafael-Silva-Oliveira, PR #1243 by @Rafael-Silva-Oliveira)
+- Stream LM Studio `reasoning_content` so model reasoning is preserved in responses (#1075 by @marunguy, PR #1175 by @daewoongoh)
+- Fix NanoGPT Muse Spark tool-use requests (PR #1310 by @app/zoomote)
+- Make settings import await provider-state persistence before reporting success (PR #1340 by @app/zoomote)
+- Default telemetry to opt-out and require explicit consent through the telemetry UI (PR #1069 by @edelauna)
+- Introduce an SDK-agnostic request configuration builder for consistent abort-signal support (#1007 by @easonLiangWorldedtech, PR #1008 by @easonLiangWorldedtech)
+- Delegate VS Code shell-profile reads to Terminal methods for more reliable profile detection (#634 by @marty-a11y, PR #1033 by @edelauna)
+- Increase the Semble archive download limit for larger codebase-intelligence binaries (#1305 by @navedmerchant, PR #1306 by @navedmerchant)
+- Stop estimating Zoo Gateway UI costs from unrelated default-model prices when authoritative cost data is unavailable (PR #1339 by @JamesRobert20)
+- Improve Mermaid label contrast in light IDE themes (PR #1285 by @app/zoomote)
+- Keep chat controls legible in light IDE themes (PR #1298 by @app/zoomote)
+- Fix the remaining chat controls that faded into light IDE themes (PR #1312 by @app/zoomote)
+- Improve shared-control contrast across IDE themes (PR #1333 by @app/zoomote)
+- Canonicalize provider and model identifiers in webview messages (PR #1143 by @WebMad)
+- Canonicalize model-router calls across providers (PR #1165 by @WebMad)
+- Enforce canonical provider identifiers through provider lint rules (#1294 by @WebMad, PR #1297 by @WebMad)
+- Enforce safe asynchronous handling in core tools (PR #1255 by @app/zoomote)
+- Build downloadable VSIX artifacts for pull requests (PR #1314 by @app/zoomote)
+
+## [3.78.0]
+
+### Minor Changes
+
+- Add NanoGPT as a configurable provider with dynamic model discovery, streaming and prompt completions, and routing preferences for speed, price, latency, throughput, tool support, and caching (PR #1239 by @taltas)
+- Add the new Gemini 3.7 Flash model to Google Gemini and Vertex AI with a 1M context window, multimodal input, prompt caching, and configurable reasoning (PR #1241 by @app/zoomote)
+- Add the new GLM 5.3 model to Z AI coding plans and OpenCode Go with a 1M context window, prompt caching, and extended reasoning controls (PR #1244 by @app/zoomote)
+- Add the new Qwen3.8 Max model to OpenCode Go with multimodal input, caching, streamed reasoning, and Anthropic Messages routing (PR #1245 by @app/zoomote)
+- Fix Azure OpenAI resource endpoints and improve Azure-specific setup guidance in OpenAI Compatible settings (#1191 by @edelauna, PR #1192 by @app/zoomote)
+- Preserve task-history titles when rapidly navigating away before a task's messages finish loading (#1180 by @edelauna, PR #1181 by @edelauna)
+- Correct Kimi Code output-token defaults and honor model limits returned by the server (#1215 by @myk1yt, PR #1217 by @myk1yt)
+- Update DeepSeek V4 Pro reasoning efforts and normalize medium, high, and extended reasoning mappings (#1235 by @WHMHammer, PR #1236 by @WHMHammer)
+- Correct DeepSeek V4 pricing and expand provider coverage for the V4 Pro 0813 checkpoint (PR #1237 by @app/zoomote)
+- Rename the default settings import/export file to `zoo-code-settings.json` throughout the extension (#1176 by @Rafael-Silva-Oliveira, PR #1177 by @Rafael-Silva-Oliveira)
+- Add Destructive Command Guard support for Intel-based macOS systems (PR #1213 by @app/zoomote)
+- Update `undici` to 6.28.0 to address security vulnerabilities (PR #1161 by @app/renovate)
+- Update Mermaid to 11.16.1 to address a prototype-pollution vulnerability (PR #1193 by @app/renovate)
+- Record tool usage centrally to prevent duplicate telemetry and sanitize raw tool names (PR #1073 by @edelauna)
+- Canonicalize shared provider settings identifiers and add registry-alignment coverage (PR #1109 by @WebMad)
+- Canonicalize provider identifiers across CLI configuration, environment mappings, and model selection (PR #1110 by @WebMad)
+- Complete the webview migration to canonical provider identifiers across provider settings and routing (PR #1141 by @WebMad)
+- Use canonical provider identifiers throughout API options and add focused interaction coverage (PR #1146 by @WebMad)
+- Canonicalize provider model configuration identifiers and provider-specific settings behavior (PR #1147 by @WebMad)
+- Migrate model-selection UI hooks to canonical provider identifiers (PR #1148 by @WebMad)
+- Reuse the retired Roo provider identifier registry while preserving migration compatibility (PR #1166 by @WebMad)
+- Introduce typed shared test utilities for API options, filesystem mocks, reset operations, VS Code doubles, and webview rendering (PR #1171 by @app/zoomote)
+- Reuse shared API option factories across Requesty, OpenRouter, and Vercel AI Gateway provider tests (PR #1178 by @app/zoomote)
+- Reuse the shared Responses client mock in X.AI provider tests (PR #1182 by @app/zoomote)
+- Reuse shared VS Code context, URI, and reset helpers in custom-mode configuration tests (PR #1190 by @app/zoomote)
+- Reuse shared reset helpers across code-index embedder tests (PR #1194 by @app/zoomote)
+- Reuse shared config test helpers and remove obsolete lint suppressions (PR #1195 by @app/zoomote)
+- Reuse shared webview render helpers across focused chat tests (PR #1196 by @app/zoomote)
+- Reuse shared reset helpers across terminal integration tests (PR #1197 by @app/zoomote)
+- Reuse shared VS Code and reset helpers in settings import/export tests (PR #1198 by @app/zoomote)
+- Reuse shared reset helpers across additional code-index tests (PR #1199 by @app/zoomote)
+- Complete another batch of shared reset-helper adoption in code-index tests (PR #1200 by @app/zoomote)
+- Finish reset-helper adoption in Semble and terminal test suites (PR #1201 by @app/zoomote)
+- Complete shared reset-helper adoption across provider tests (PR #1202 by @app/zoomote)
+- Reuse shared webview render helpers across chat and settings tests (PR #1203 by @app/zoomote)
+- Complete shared webview render-helper adoption in the remaining settings tests (PR #1204 by @app/zoomote)
+- Merge the v3.76.0 release preparation branch into `main` (PR #1173 by @navedmerchant)
+
+## [3.76.0]
+
+### Minor Changes
+
+- Add Destructive Command Guard as an opt-in safety layer that blocks dangerous terminal commands while allowing longer tasks to continue without repeated approvals (#1057 by @navedmerchant, PR #1061 by @navedmerchant)
+- Streamline Destructive Command Guard approval handling so safe commands can continue with fewer interruptions (#1058 by @navedmerchant, PR #1062 by @navedmerchant)
+- Harden Destructive Command Guard binary installation and platform handling (#1056 by @navedmerchant, PR #1060 by @navedmerchant)
+- Strengthen shared managed-binary downloads, archive extraction, verification, and atomic installation (#1055 by @navedmerchant, PR #1059 by @navedmerchant)
+- Fix Zoo starting the next step before a terminal command finishes (PR #1145 by @app/zoomote)
+- Add an OpenAI Codex response-speed selector to provider settings (PR #1076 by @WebMad)
+- Update DeepSeek model configurations and defaults (#1082 by @WHMHammer, PR #1083 by @WHMHammer)
+- Isolate each task's provider configuration from changes to the currently focused provider state (PR #1085 by @edelauna)
+- Isolate provider-profile mutations from running tasks to prevent mid-task configuration changes (PR #1087 by @edelauna)
+- Group nearby, related tool approval requests while keeping unrelated requests separate (#1004 by @easonLiangWorldedtech, PR #1005 by @easonLiangWorldedtech)
+- Add telemetry circuit breaking and drain pending events during shutdown for more reliable, bounded delivery (PR #1070 by @edelauna)
+- Aggregate task-completion telemetry using incremental delta installments (PR #1071 by @edelauna)
+- Deduplicate concurrent model-cache fetches and throttle telemetry for empty provider responses (PR #1072 by @edelauna)
+- Fix Semble archive extraction on Windows by safely encoding the extraction command (#1167 by @navedmerchant, PR #1168 by @navedmerchant)
+- Introduce shared provider-stream test utilities to reduce duplicated stream setup (PR #1086 by @app/zoomote)
+- Reuse the shared webview query-client helper in tests (PR #1088 by @app/zoomote)
+- Migrate Requesty provider tests to shared stream helpers (PR #1089 by @app/zoomote)
+- Migrate Unbound provider tests to shared stream helpers (PR #1090 by @app/zoomote)
+- Migrate OpenAI-family provider tests to shared stream helpers (PR #1091 by @app/zoomote)
+- Migrate base OpenAI-compatible provider tests to shared stream helpers (PR #1092 by @app/zoomote)
+- Migrate OpenAI provider tests to shared stream helpers (PR #1093 by @app/zoomote)
+- Migrate Anthropic Vertex provider tests to shared stream helpers (PR #1094 by @app/zoomote)
+- Migrate LiteLLM and Z.ai provider tests to shared stream helpers (PR #1095 by @app/zoomote)
+- Migrate Friendli, OpenCode Go, and MiMo provider tests to shared stream helpers (PR #1102 by @app/zoomote)
+- Migrate Qwen, LM Studio, and Fireworks provider tests to shared stream helpers (PR #1103 by @app/zoomote)
+- Migrate Kenari, MiniMax, Vercel, and Mistral provider tests to shared stream helpers (PR #1105 by @app/zoomote)
+- Finish the provider-stream test-helper rollout across the remaining provider suites (PR #1169 by @app/zoomote)
+- Merge the v3.74.0 release preparation branch into `main` (PR #1081 by @taltas)
+
+## [3.74.0]
+
+### Minor Changes
+
+- Add Fast priority mode for OpenAI Codex, persisting the selection and sending it with requests (PR #1063 by @WebMad)
+- Add higher reasoning-effort options for OpenAI-compatible models (#882 by @MINLEGO, PR #1051 by @ivanarifin)
+- Fetch router-provider model metadata before making context-management decisions (PR #1053 by @JamesRobert20)
+- Make Ollama model refreshes reliable, surface refresh errors, and use the base URL currently being edited (#877 by @navedmerchant, PR #878 by @navedmerchant)
+- Fix Amazon Bedrock DNS resolution when using a corporate proxy (#905 by @LouisClt, PR #906 by @LouisClt)
+- Add reasoning-parameter support to the Friendli provider (PR #886 by @Lee-Si-Yoon)
+- Keep Save-managed settings in the local editing buffer until the user explicitly saves (#862 by @JunyongParkDev, PR #872 by @JunyongParkDev)
+- Stop prompting about command output after short foreground commands have already completed (#1042 by @edelauna, PR #1043 by @app/zoomote)
+- Keep Architect mode plans workspace-relative so creating `./plans` does not fail on read-only filesystem roots (#965 by @juneleung, PR #968 by @app/zoomote)
+- Replace remaining user-facing Roo branding with Zoo branding (#551 by @proyectoauraorg, PR #971 by @rrewll)
+- Introduce a semaphore-based task scheduler for controlled task execution (#358 by @edelauna, PR #1031 by @edelauna)
+- Introduce `TaskRegistry` and migrate task-stack management to it (#367 by @edelauna, PR #1014 by @edelauna)
+- Complete the API provider migration to canonical provider identifiers (#955 by @WebMad, PR #1012 by @WebMad)
+- Use canonical provider identifiers for default model definitions (#954 by @WebMad, PR #991 by @WebMad)
+- Use canonical provider identifiers for API model caches (#957 by @WebMad, PR #1020 by @WebMad)
+- Use canonical provider identifiers in shared profile settings (#956 by @WebMad, PR #1019 by @WebMad)
+- Use canonical provider identifiers throughout extension-core flows (#958 by @WebMad, PR #1022 by @WebMad)
+- Use canonical provider identifiers throughout the webview (#959 by @WebMad, PR #1023 by @WebMad)
+- Finish the repository-wide canonical provider identifier audit (#960 by @WebMad, PR #1030 by @WebMad)
+- Centralize API service-tier types and helpers (PR #1040 by @WebMad)
+- Support the platform-package layout introduced by `@vscode/ripgrep` 1.18 and later (#1024 by @saravanaraj0078-lab, PR #1032 by @edelauna)
+- Update `shell-quote` to 1.9.0 to incorporate security fixes (PR #986 by @app/renovate)
+- Update the development and build toolchain to Node.js 22.23.1 LTS (PR #743 by @app/renovate)
+- Add a Playwright visual-regression harness for webview components (#515 by @edelauna, PR #526 by @edelauna)
+- Enforce the no-floating-promises lint ratchet in `core/webview` (#949 by @edelauna, PR #950 by @morgan-coded)
+- Harden the end-to-end workflow against transient VS Code binary download failures (#1044 by @edelauna, PR #1045 by @app/zoomote)
+- Isolate mocked subtask fixtures to prevent flaky parent-resume tests (#1001 by @app/zoomote, PR #1002 by @app/zoomote)
+- Prevent cancelled delayed mock streams from leaking between subtask end-to-end tests (PR #1074 by @app/zoomote)
+- Merge the v3.72.0 release preparation branch into `main` (PR #1013 by @navedmerchant)
+
 ## [3.72.0]
 
 ### Minor Changes

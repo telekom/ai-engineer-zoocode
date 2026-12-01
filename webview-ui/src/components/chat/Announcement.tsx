@@ -1,7 +1,6 @@
-import { memo, type ReactNode, useState } from "react"
+import { memo, type MouseEvent, type ReactNode, useState } from "react"
 import { Trans } from "react-i18next"
 import { SiDiscord, SiReddit, SiX } from "react-icons/si"
-import { VSCodeLink } from "@vscode/webview-ui-toolkit/react"
 
 import { Package } from "@roo/package"
 import { useAppTranslation } from "@src/i18n/TranslationContext"
@@ -20,11 +19,21 @@ interface AnnouncementProps {
  * announcement will render. As soon as an announcement is shown, the id will be
  * updated in state. This ensures that announcements are not shown more than
  * once, even if the user doesn't close it themselves.
+ * Release-specific copy uses `chat.json` announcement keys. English is drafted
+ * first; other locales are updated separately after the copy is approved.
  */
+
+// Brand names, same in every language.
+const socialLinks = [
+	{ Icon: SiX, label: "X", href: "https://x.com/ZooCodeDev" },
+	{ Icon: SiDiscord, label: "Discord", href: EXTERNAL_LINKS.DISCORD },
+	{ Icon: SiReddit, label: "Reddit", href: EXTERNAL_LINKS.REDDIT },
+]
 
 const Announcement = ({ hideAnnouncement }: AnnouncementProps) => {
 	const { t } = useAppTranslation()
 	const [open, setOpen] = useState(true)
+	const zooPassUrl = t("chat:announcement.release.highlight0Url")
 
 	return (
 		<Dialog
@@ -43,7 +52,17 @@ const Announcement = ({ hideAnnouncement }: AnnouncementProps) => {
 				<div>
 					<div className="mb-4">
 						<p className="mb-3">{t("chat:announcement.release.heading")}</p>
-						<ul className="list-disc list-inside text-sm space-y-1.5">
+						<ul className="list-none p-0 text-sm space-y-1.5">
+							<li>
+								{t("chat:announcement.release.highlight0")}
+								<br />
+								<a
+									href={zooPassUrl}
+									className="text-vscode-textLink-foreground"
+									onClick={openExternal(zooPassUrl)}>
+									{zooPassUrl}
+								</a>
+							</li>
 							<li>{t("chat:announcement.release.highlight1")}</li>
 							<li>{t("chat:announcement.release.highlight2")}</li>
 							<li>{t("chat:announcement.release.highlight3")}</li>
@@ -52,26 +71,19 @@ const Announcement = ({ hideAnnouncement }: AnnouncementProps) => {
 
 					<div className="mt-4 text-sm text-center text-vscode-descriptionForeground">
 						<div className="flex items-center justify-center gap-4">
-							<SocialLink
-								icon={<SiX className="w-4 h-4" aria-hidden />}
-								label="X"
-								href="https://x.com/ZooCodeDev"
-							/>
-							<SocialLink
-								icon={<SiDiscord className="w-4 h-4" aria-hidden />}
-								label="Discord"
-								href="https://discord.gg/VxfP4Vx3gX"
-							/>
-							<SocialLink
-								icon={<SiReddit className="w-4 h-4" aria-hidden />}
-								label="Reddit"
-								href="https://www.reddit.com/r/ZooCode/"
-							/>
+							{socialLinks.map(({ Icon, label, href }) => (
+								<SocialLink
+									key={href}
+									icon={<Icon className="w-4 h-4" aria-hidden />}
+									label={label}
+									href={href}
+								/>
+							))}
 						</div>
 					</div>
 
 					<div className="mt-3 text-sm text-center text-vscode-descriptionForeground">
-						<Trans i18nKey="chat:announcement.support" components={{ githubLink: <GitHubLink /> }} />
+						<Trans t={t} i18nKey="chat:announcement.support" components={{ githubLink: <GitHubLink /> }} />
 					</div>
 				</div>
 			</DialogContent>
@@ -79,28 +91,33 @@ const Announcement = ({ hideAnnouncement }: AnnouncementProps) => {
 	)
 }
 
+// VS Code's webview bootstrap intercepts clicks on any anchor with an href
+// at the document level and opens the URL itself; it never checks
+// defaultPrevented, so a click also handled here would open the URL twice.
+// Stop propagation so the document-level handler never sees the click.
+const openExternal = (url: string) => (event: MouseEvent<HTMLAnchorElement>) => {
+	event.preventDefault()
+	event.stopPropagation()
+	vscode.postMessage({ type: "openExternal", url })
+}
+
 const SocialLink = ({ icon, label, href }: { icon: ReactNode; label: string; href: string }) => (
-	<VSCodeLink
+	<a
 		href={href}
-		className="inline-flex items-center gap-1"
-		onClick={(e) => {
-			e.preventDefault()
-			vscode.postMessage({ type: "openExternal", url: href })
-		}}>
+		className="inline-flex items-center gap-1 text-vscode-textLink-foreground"
+		onClick={openExternal(href)}>
 		{icon}
 		<span className="sr-only">{label}</span>
-	</VSCodeLink>
+	</a>
 )
 
 const GitHubLink = ({ children }: { children?: ReactNode }) => (
-	<VSCodeLink
+	<a
 		href={EXTERNAL_LINKS.GITHUB_REPO}
-		onClick={(e) => {
-			e.preventDefault()
-			vscode.postMessage({ type: "openExternal", url: EXTERNAL_LINKS.GITHUB_REPO })
-		}}>
+		className="text-vscode-textLink-foreground underline"
+		onClick={openExternal(EXTERNAL_LINKS.GITHUB_REPO)}>
 		{children}
-	</VSCodeLink>
+	</a>
 )
 
 export default memo(Announcement)

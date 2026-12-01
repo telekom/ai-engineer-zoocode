@@ -5,6 +5,8 @@ import { QdrantVectorStore } from "../qdrant-client"
 import { getWorkspacePath } from "../../../../utils/path"
 import { DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_SEARCH_MIN_SCORE } from "../../constants"
 
+import { clearAllMocks } from "../../../../test-utils/reset"
+
 // Mocks
 vitest.mock("@qdrant/js-client-rest")
 vitest.mock("crypto")
@@ -55,7 +57,7 @@ describe("QdrantVectorStore", () => {
 	const expectedCollectionName = `ws-${mockHashedPath.substring(0, 16)}`
 
 	beforeEach(() => {
-		vitest.clearAllMocks()
+		clearAllMocks()
 
 		// Mock QdrantClient constructor
 		;(QdrantClient as any).mockImplementation(function () {
@@ -92,7 +94,7 @@ describe("QdrantVectorStore", () => {
 		expect((vectorStore as any).vectorSize).toBe(mockVectorSize)
 	})
 	it("should handle constructor with default URL when none provided", () => {
-		const vectorStoreWithDefaults = new QdrantVectorStore(mockWorkspacePath, undefined as any, mockVectorSize)
+		new QdrantVectorStore(mockWorkspacePath, undefined as any, mockVectorSize)
 
 		expect(QdrantClient).toHaveBeenLastCalledWith({
 			host: "localhost",
@@ -106,7 +108,7 @@ describe("QdrantVectorStore", () => {
 	})
 
 	it("should handle constructor without API key", () => {
-		const vectorStoreWithoutKey = new QdrantVectorStore(mockWorkspacePath, mockQdrantUrl, mockVectorSize)
+		new QdrantVectorStore(mockWorkspacePath, mockQdrantUrl, mockVectorSize)
 
 		expect(QdrantClient).toHaveBeenLastCalledWith({
 			host: "mock-qdrant",
@@ -984,9 +986,7 @@ describe("QdrantVectorStore", () => {
 
 	it("should return true when collection exists", async () => {
 		mockQdrantClientInstance.getCollection.mockResolvedValue({
-			config: {
-				/* collection data */
-			},
+			config: {/* collection data */},
 		} as any)
 
 		const result = await vectorStore.collectionExists()

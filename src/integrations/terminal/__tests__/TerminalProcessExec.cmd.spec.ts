@@ -2,6 +2,7 @@
 
 import * as vscode from "vscode"
 
+import { clearAllMocks } from "../../../test-utils/reset"
 import { ExitCodeDetails } from "../types"
 import { TerminalProcess } from "../TerminalProcess"
 import { Terminal } from "../Terminal"
@@ -154,10 +155,13 @@ async function testCmdCommand(
 		mockTerminalInfo.process = terminalProcess
 
 		// Get the event handlers from the mock
-		const eventHandlers = (vscode as any).__eventHandlers
+		// The vscode mock exposes its registered event handlers for manual firing.
+		const eventHandlers = (
+			vscode as typeof vscode & { __eventHandlers: Record<string, ((event: unknown) => void) | undefined> }
+		).__eventHandlers
 
 		// Execute the command first to set up the process
-		terminalProcess.run(command)
+		const runPromise = terminalProcess.run(command)
 
 		// Trigger the start terminal shell execution event through VSCode mock
 		if (eventHandlers.startTerminalShellExecution) {
@@ -191,9 +195,10 @@ async function testCmdCommand(
 		// will be consumed before this fires. Firing synchronously would let
 		// DONE_SENTINEL win the Promise.race and skip unconsumed chunks.
 		if (eventHandlers.endTerminalShellExecution) {
+			const endHandler = eventHandlers.endTerminalShellExecution
 			const _exitCode = exitCode
 			setTimeout(() => {
-				eventHandlers.endTerminalShellExecution({
+				endHandler({
 					terminal: mockTerminal,
 					execution: mockExecution,
 					exitCode: _exitCode,
@@ -213,6 +218,7 @@ async function testCmdCommand(
 
 		// Wait for the command to complete or timeout
 		await Promise.race([completedPromise, timeoutPromise])
+		await runPromise
 
 		// Calculate execution time in microseconds
 		if (!timeRecorded) {
@@ -251,7 +257,7 @@ describePlatform("TerminalProcess with CMD Command Output", () => {
 	beforeEach(() => {
 		// Reset state between tests
 		TerminalRegistry["terminals"] = []
-		vi.clearAllMocks()
+		clearAllMocks()
 	})
 
 	// Each test uses CMD-specific commands to test the same functionality
