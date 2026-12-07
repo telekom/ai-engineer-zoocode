@@ -1,13 +1,17 @@
 // npx vitest run src/core/tools/__tests__/executeCommandTool.spec.ts
 
 import type { ToolUsage } from "@roo-code/types"
+import fs from "fs/promises"
+import { constants as fsConstants, type Stats } from "fs"
 import * as vscode from "vscode"
 
 import { Task } from "../../task/Task"
+import * as autoApprovalModule from "../../auto-approval"
 import { formatResponse } from "../../prompts/responses"
 import { ToolUse, AskApproval, HandleError, PushToolResult } from "../../../shared/tools"
 import { unescapeHtmlEntities } from "../../../utils/text-normalization"
 import { Terminal } from "../../../integrations/terminal/Terminal"
+import { TerminalRegistry } from "../../../integrations/terminal/TerminalRegistry"
 import type { RooTerminalCallbacks, RooTerminalProcess } from "../../../integrations/terminal/types"
 
 // Mock dependencies
@@ -18,12 +22,18 @@ vitest.mock("execa", () => ({
 vitest.mock("fs/promises", () => ({
 	default: {
 		access: vitest.fn().mockResolvedValue(undefined),
+		stat: vitest.fn().mockResolvedValue({ isDirectory: () => true }),
 	},
 }))
 
 vitest.mock("vscode", () => ({
 	workspace: {
 		getConfiguration: vitest.fn(),
+	},
+	// The Task module's real blanket-policy helpers load the editor decoration
+	// controller, which builds a decoration type at import time.
+	window: {
+		createTextEditorDecorationType: vitest.fn().mockReturnValue({ dispose: vitest.fn() }),
 	},
 }))
 
@@ -42,12 +52,31 @@ vitest.mock("../../../integrations/terminal/TerminalRegistry", () => ({
 	},
 }))
 
-vitest.mock("../../task/Task")
+// The handler calls `isBlanketDenyEngaged` and reads
+// `BLANKET_DENY_AUTO_DENY_KINDS` from the Task module, so the blanket-policy
+// helpers must stay real while the Task class itself stays a stub.
+vitest.mock("../../task/Task", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../task/Task")>()
+	return { ...actual, Task: vitest.fn() }
+})
 vitest.mock("../../prompts/responses")
+
+const mockRunDcg = vitest.fn()
+const mockEnsureDcgInstalled = vitest.fn()
+
+vitest.mock("../../../services/destructive-command-guard", () => ({
+	runDcg: mockRunDcg,
+	ensureDcgInstalled: mockEnsureDcgInstalled,
+}))
 
 // Import the module
 import * as executeCommandModule from "../ExecuteCommandTool"
 const { executeCommandTool } = executeCommandModule
+
+// Spies installed on the auto-approval module are not restored between tests,
+// so a delegating spy must call the real policy captured at import time:
+// capturing inside a test can capture another test's leaked spy and recurse.
+const realCheckAutoApproval = autoApprovalModule.checkAutoApproval
 
 describe("executeCommandTool", () => {
 	// Setup common test variables
@@ -79,14 +108,19 @@ describe("executeCommandTool", () => {
 			recordToolUsage: vitest.fn().mockReturnValue({} as ToolUsage),
 			recordToolError: vitest.fn(),
 			supersedePendingAsk: vitest.fn(),
+			terminalProcesses: new Map(),
+			recordBlanketCommandDenial: vitest.fn(),
 			providerRef: {
 				deref: vitest.fn().mockResolvedValue({
+					contextProxy: {
+						getValue: vitest.fn().mockReturnValue(false),
+					},
 					getState: vitest.fn().mockResolvedValue({
 						terminalOutputLineLimit: 500,
 						terminalOutputCharacterLimit: 100000,
 						terminalShellIntegrationDisabled: true,
 					}),
-					postMessageToWebview: vitest.fn(),
+					postMessageToWebview: vitest.fn().mockResolvedValue(undefined),
 				}),
 			},
 			lastMessageTs: Date.now(),
@@ -96,10 +130,12 @@ describe("executeCommandTool", () => {
 		mockAskApproval = vitest.fn().mockResolvedValue(true)
 		mockHandleError = vitest.fn().mockResolvedValue(undefined)
 		mockPushToolResult = vitest.fn()
+		mockRunDcg.mockResolvedValue({ decision: "allow" })
+		mockEnsureDcgInstalled.mockResolvedValue("/test/storage/dcg")
 
 		// Setup vscode config mock
 		const mockConfig = {
-			get: vitest.fn().mockImplementation((key: string, defaultValue: any) => {
+			get: vitest.fn().mockImplementation((_key: string, defaultValue: any) => {
 				return defaultValue
 			}),
 		}
@@ -166,6 +202,7 @@ describe("executeCommandTool", () => {
 				askApproval: mockAskApproval as unknown as AskApproval,
 				handleError: mockHandleError as unknown as HandleError,
 				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
 			})
 
 			// Verify
@@ -187,6 +224,7 @@ describe("executeCommandTool", () => {
 				askApproval: mockAskApproval as unknown as AskApproval,
 				handleError: mockHandleError as unknown as HandleError,
 				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
 			})
 
 			// Verify - command approved, result pushed, and custom cwd passed to terminal
@@ -199,6 +237,693 @@ describe("executeCommandTool", () => {
 	})
 
 	describe("Error handling", () => {
+		it("reports command parse errors to the webview", async () => {
+			const provider = await mockCline.providerRef.deref()
+			mockToolUse.params.command = 'echo "unterminated'
+			mockToolUse.nativeArgs = { command: 'echo "unterminated' }
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(provider.postMessageToWebview).toHaveBeenCalledWith(
+				expect.objectContaining({
+					type: "commandExecutionStatus",
+					text: expect.stringContaining('"status":"error"'),
+				}),
+			)
+			expect(mockAskApproval).not.toHaveBeenCalled()
+		})
+
+		it("posts fallback status when retrying a pre-submission shell integration failure", async () => {
+			const provider = await mockCline.providerRef.deref()
+			const shellError = new executeCommandModule.ShellIntegrationError("startup failed", false)
+			const failedProcess = Object.assign(Promise.reject(shellError), {
+				continue: vitest.fn(),
+				abort: vitest.fn(),
+			})
+			const successfulProcess = Object.assign(Promise.resolve(), {
+				continue: vitest.fn(),
+				abort: vitest.fn(),
+			})
+			// The terminal mock only needs the Promise surface used by this execution path.
+			const successfulTerminalProcess = successfulProcess as unknown as RooTerminalProcess
+
+			vitest
+				.mocked(TerminalRegistry.getOrCreateTerminal)
+				.mockResolvedValueOnce({
+					runCommand: vitest.fn().mockReturnValue(failedProcess),
+					getCurrentWorkingDirectory: vitest.fn().mockReturnValue("/test/workspace"),
+				} as never)
+				.mockResolvedValueOnce({
+					runCommand: vitest.fn().mockImplementation((_command: string, callbacks: RooTerminalCallbacks) => {
+						void callbacks.onCompleted?.("", successfulTerminalProcess)
+						callbacks.onShellExecutionComplete?.({ exitCode: 0 }, successfulTerminalProcess)
+						return successfulProcess
+					}),
+					getCurrentWorkingDirectory: vitest.fn().mockReturnValue("/test/workspace"),
+				} as never)
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(provider.postMessageToWebview).toHaveBeenCalledWith(
+				expect.objectContaining({
+					type: "commandExecutionStatus",
+					text: expect.stringContaining('"status":"fallback"'),
+				}),
+			)
+			expect(TerminalRegistry.getOrCreateTerminal).toHaveBeenCalledTimes(2)
+		})
+
+		it.each([
+			[undefined, undefined, "executeCommand.destructiveCommandGuard.blocked"],
+			["matches a destructive pattern", undefined, "executeCommand.destructiveCommandGuard.blockedWithReason"],
+			[undefined, "recursive-delete", "executeCommand.destructiveCommandGuard.blockedWithRule"],
+			[
+				"matches a destructive pattern",
+				"recursive-delete",
+				"executeCommand.destructiveCommandGuard.blockedWithReasonAndRule",
+			],
+		])("selects the localized DCG block message for reason %s and rule %s", (reason, ruleId, expected) => {
+			expect(executeCommandModule.formatDcgBlockedMessage(reason, ruleId)).toBe(expected)
+		})
+
+		it("shows a DCG block message as an error before requesting explicit approval", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState.mockResolvedValue({
+				destructiveCommandGuardEnabled: true,
+				terminalShellIntegrationDisabled: true,
+			})
+			mockRunDcg.mockResolvedValue({
+				decision: "deny",
+				reason: "matches a destructive pattern",
+				ruleId: "recursive-delete",
+			})
+			mockAskApproval.mockResolvedValue(false)
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(mockCline.say).toHaveBeenCalledWith(
+				"error",
+				"executeCommand.destructiveCommandGuard.blockedWithReasonAndRule",
+			)
+			expect(mockAskApproval).toHaveBeenCalledWith("command", "echo test", undefined, true)
+		})
+
+		it("requests normal approval when DCG allows the command", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState.mockResolvedValue({
+				destructiveCommandGuardEnabled: true,
+				terminalShellIntegrationDisabled: true,
+			})
+			mockRunDcg.mockResolvedValue({ decision: "allow" })
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			// The DCG verdict is forwarded so checkAutoApproval auto-approves from
+			// the verdict itself rather than inferring it from settings alone.
+			expect(mockAskApproval).toHaveBeenCalledWith("command", "echo test", undefined, false, {
+				dcgDecision: { decision: "allow" },
+			})
+			expect(mockPushToolResult).toHaveBeenCalled()
+		})
+
+		it("passes the DCG deny verdict unprotected when blanket auto-deny is engaged", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState.mockResolvedValue({
+				destructiveCommandGuardEnabled: true,
+				terminalShellIntegrationDisabled: true,
+				alwaysDenyUnapprovedCommands: true,
+				autoApprovalEnabled: true,
+				alwaysAllowExecute: true,
+			})
+			mockRunDcg.mockResolvedValue({ decision: "deny", reason: "matches a destructive pattern" })
+			mockAskApproval.mockResolvedValue(false)
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			// Blanket mode: not protected, so checkAutoApproval resolves the ask as
+			// an automatic denial carrying the DCG reason instead of prompting.
+			expect(mockAskApproval).toHaveBeenCalledWith("command", "echo test", undefined, false, {
+				dcgDecision: { decision: "deny", reason: "matches a destructive pattern" },
+			})
+		})
+
+		it("keeps the protected prompt when DCG denies and blanket auto-deny is off", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState.mockResolvedValue({
+				destructiveCommandGuardEnabled: true,
+				terminalShellIntegrationDisabled: true,
+				alwaysDenyUnapprovedCommands: false,
+				autoApprovalEnabled: true,
+				alwaysAllowExecute: true,
+			})
+			mockRunDcg.mockResolvedValue({ decision: "deny", reason: "matches a destructive pattern" })
+			mockAskApproval.mockResolvedValue(false)
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(mockAskApproval).toHaveBeenCalledWith("command", "echo test", undefined, true)
+		})
+
+		it("keeps the protected prompt when blanket auto-deny is on but command auto-approval is off", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState.mockResolvedValue({
+				destructiveCommandGuardEnabled: true,
+				terminalShellIntegrationDisabled: true,
+				alwaysDenyUnapprovedCommands: true,
+				autoApprovalEnabled: false,
+				alwaysAllowExecute: true,
+			})
+			mockRunDcg.mockResolvedValue({ decision: "deny", reason: "matches a destructive pattern" })
+			mockAskApproval.mockResolvedValue(false)
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(mockAskApproval).toHaveBeenCalledWith("command", "echo test", undefined, true)
+		})
+
+		it("keeps the protected prompt when blanket auto-deny is on but execute auto-approval is off", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState.mockResolvedValue({
+				destructiveCommandGuardEnabled: true,
+				terminalShellIntegrationDisabled: true,
+				alwaysDenyUnapprovedCommands: true,
+				autoApprovalEnabled: true,
+				alwaysAllowExecute: false,
+			})
+			mockRunDcg.mockResolvedValue({ decision: "deny", reason: "matches a destructive pattern" })
+			mockAskApproval.mockResolvedValue(false)
+
+			// Structural harness double — mockCline carries only the fields the handler reads; a typed Task is impractical.
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				// vi.fn stands in for the AskApproval signature; every test in this block uses this identical cast.
+				askApproval: mockAskApproval as unknown as AskApproval,
+				// vi.fn stands in for the HandleError signature; every test in this block uses this identical cast.
+				handleError: mockHandleError as unknown as HandleError,
+				// vi.fn stands in for the PushToolResult signature; every test in this block uses this identical cast.
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(mockAskApproval).toHaveBeenCalledWith("command", "echo test", undefined, true)
+		})
+
+		it("denies an approved command at execute time when blanket deny engages during the approval dwell", async () => {
+			// The seconds-wide window: the approval rode on the pre-ask snapshot
+			// taken with blanket deny off, and the engagement save lands before
+			// the command reaches the terminal. The execute-time re-check must
+			// deny instead of executing, and the blanket-kind denial must latch
+			// the turn so the queue message this denial leaves cannot stand in
+			// as approval for a later ask.
+			const provider = await mockCline.providerRef.deref()
+			provider.getState
+				.mockResolvedValueOnce({
+					alwaysDenyUnapprovedCommands: false,
+					autoApprovalEnabled: true,
+					alwaysAllowExecute: true,
+					allowedCommands: [],
+					deniedCommands: [],
+					destructiveCommandGuardEnabled: false,
+					terminalShellIntegrationDisabled: true,
+				})
+				.mockResolvedValue({
+					alwaysDenyUnapprovedCommands: true,
+					autoApprovalEnabled: true,
+					alwaysAllowExecute: true,
+					allowedCommands: [],
+					deniedCommands: [],
+					destructiveCommandGuardEnabled: false,
+					terminalShellIntegrationDisabled: true,
+				})
+			mockAskApproval.mockResolvedValue(true)
+
+			// The `as Task` cast is documentary — the harness double is `any`-typed,
+			// so it and the `vi.fn` callbacks already satisfy the parameter types.
+			await executeCommandTool.handle(mockCline as Task, mockToolUse, {
+				askApproval: mockAskApproval,
+				handleError: mockHandleError,
+				pushToolResult: mockPushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			// Position pin: the denial must arrive after an ask actually happened —
+			// a pre-approval gate would deny without ever asking.
+			expect(mockAskApproval).toHaveBeenCalledTimes(1)
+
+			// Denied, not executed: the command never reaches the terminal.
+			expect(executeCommandModule.executeCommandInTerminal).not.toHaveBeenCalled()
+			expect(mockCline.recordBlanketCommandDenial).toHaveBeenCalledTimes(1)
+			expect(formatResponse.toolAutoDenied).toHaveBeenCalledWith({
+				reason: expect.stringContaining("not on the command allowlist"),
+				offendingCommand: "echo test",
+				ruleId: undefined,
+			})
+			expect(formatResponse.toolError).not.toHaveBeenCalled()
+			expect(mockPushToolResult).toHaveBeenCalledTimes(1)
+		})
+
+		it("routes a guard flip during the approval dwell to a retryable error without latching", async () => {
+			// The DCG setting flips on between approval and execution: the tool
+			// holds no verdict for this command, so the fresh read denies with the
+			// guard-state inconsistency. That is not a policy denial: the payload
+			// stays a retryable tool error, and nothing latches — a re-issue
+			// carrying a verdict may still execute.
+			const provider = await mockCline.providerRef.deref()
+			provider.getState
+				.mockResolvedValueOnce({
+					alwaysDenyUnapprovedCommands: true,
+					autoApprovalEnabled: true,
+					alwaysAllowExecute: true,
+					allowedCommands: [],
+					deniedCommands: [],
+					destructiveCommandGuardEnabled: false,
+					terminalShellIntegrationDisabled: true,
+				})
+				.mockResolvedValue({
+					alwaysDenyUnapprovedCommands: true,
+					autoApprovalEnabled: true,
+					alwaysAllowExecute: true,
+					allowedCommands: [],
+					deniedCommands: [],
+					destructiveCommandGuardEnabled: true,
+					terminalShellIntegrationDisabled: true,
+				})
+			mockAskApproval.mockResolvedValue(true)
+
+			await executeCommandTool.handle(mockCline as Task, mockToolUse, {
+				askApproval: mockAskApproval,
+				handleError: mockHandleError,
+				pushToolResult: mockPushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			// Same position pin as the sibling test: asked first, denied by the re-check.
+			expect(mockAskApproval).toHaveBeenCalledTimes(1)
+			expect(executeCommandModule.executeCommandInTerminal).not.toHaveBeenCalled()
+			expect(mockCline.recordBlanketCommandDenial).not.toHaveBeenCalled()
+			expect(formatResponse.toolAutoDenied).not.toHaveBeenCalled()
+			expect(formatResponse.toolError).toHaveBeenCalledWith(expect.stringContaining("not a policy denial"))
+			expect(mockPushToolResult).toHaveBeenCalledTimes(1)
+		})
+
+		// Shared scenario for the protected-prompt transition: the command is
+		// DCG-denied with blanket auto-deny OFF, so the user sees the protected
+		// prompt, explicitly approves it, and the blanket setting engages before
+		// the command reaches the terminal.
+		const setupProtectedDwellFlip = async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState
+				.mockResolvedValueOnce({
+					destructiveCommandGuardEnabled: true,
+					alwaysDenyUnapprovedCommands: false,
+					autoApprovalEnabled: true,
+					alwaysAllowExecute: true,
+					allowedCommands: [],
+					deniedCommands: [],
+					terminalShellIntegrationDisabled: true,
+				})
+				.mockResolvedValue({
+					destructiveCommandGuardEnabled: true,
+					alwaysDenyUnapprovedCommands: true,
+					autoApprovalEnabled: true,
+					alwaysAllowExecute: true,
+					allowedCommands: [],
+					deniedCommands: [],
+					terminalShellIntegrationDisabled: true,
+				})
+			mockRunDcg.mockResolvedValue({
+				decision: "deny",
+				reason: "matches a destructive pattern",
+				ruleId: "recursive-delete",
+			})
+			// The user affirmatively approves the protected prompt during the dwell.
+			mockAskApproval.mockResolvedValue(true)
+			return provider
+		}
+
+		it("auto-denies a DCG-denied protected command when blanket deny engages during the approval dwell", async () => {
+			await setupProtectedDwellFlip()
+
+			await executeCommandTool.handle(mockCline, mockToolUse, {
+				askApproval: mockAskApproval,
+				handleError: mockHandleError,
+				pushToolResult: mockPushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			// The prompt shown was the protected one — the blanket setting was off
+			// when the ask was built.
+			expect(mockAskApproval).toHaveBeenCalledWith("command", "echo test", undefined, true)
+
+			// The blanket denial wins over the affirmative approval: the command
+			// never reaches the terminal. The provider-level assertion is the
+			// load-bearing one — it is the real execution boundary.
+			expect(TerminalRegistry.getOrCreateTerminal).not.toHaveBeenCalled()
+			expect(executeCommandModule.executeCommandInTerminal).not.toHaveBeenCalled()
+			expect(mockCline.recordBlanketCommandDenial).toHaveBeenCalledTimes(1)
+			expect(formatResponse.toolAutoDenied).toHaveBeenCalledWith({
+				reason: expect.stringContaining("matches a destructive pattern"),
+				offendingCommand: "echo test",
+				ruleId: "recursive-delete",
+			})
+			expect(formatResponse.toolError).not.toHaveBeenCalled()
+			expect(mockPushToolResult).toHaveBeenCalledTimes(1)
+		})
+
+		it("re-derives the recheck's protected flag from the fresh state instead of forwarding the latched prompt flag", async () => {
+			await setupProtectedDwellFlip()
+			const originalCheckAutoApproval = autoApprovalModule.checkAutoApproval
+			const recheckSpy = vitest
+				.spyOn(autoApprovalModule, "checkAutoApproval")
+				.mockImplementation((args) => originalCheckAutoApproval(args))
+
+			await executeCommandTool.handle(mockCline, mockToolUse, {
+				askApproval: mockAskApproval,
+				handleError: mockHandleError,
+				pushToolResult: mockPushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(recheckSpy).toHaveBeenCalledTimes(1)
+			// The ask the user answered was protected, but protection is a property
+			// of the policy that produced the prompt. Forwarding the latched flag
+			// would make `checkAutoApproval` short-circuit to `ask` before ever
+			// evaluating the now-engaged blanket denial.
+			expect(recheckSpy).toHaveBeenCalledWith(expect.objectContaining({ ask: "command", isProtected: false }))
+			expect(TerminalRegistry.getOrCreateTerminal).not.toHaveBeenCalled()
+		})
+
+		it("fails closed when the execute-time recheck returns a non-approval other than deny", async () => {
+			await setupProtectedDwellFlip()
+			// The blanket-engaged command policy never answers `ask` today; force a
+			// result from the permitted-but-unexpected tail of the union to pin that
+			// any non-approval blocks execution instead of falling through.
+			vitest.spyOn(autoApprovalModule, "checkAutoApproval").mockResolvedValue({ decision: "ask" })
+
+			await executeCommandTool.handle(mockCline, mockToolUse, {
+				askApproval: mockAskApproval,
+				handleError: mockHandleError,
+				pushToolResult: mockPushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(TerminalRegistry.getOrCreateTerminal).not.toHaveBeenCalled()
+			expect(executeCommandModule.executeCommandInTerminal).not.toHaveBeenCalled()
+			// Not a policy denial: no latch, and the retryable-error channel instead.
+			expect(mockCline.recordBlanketCommandDenial).not.toHaveBeenCalled()
+			expect(formatResponse.toolAutoDenied).not.toHaveBeenCalled()
+			expect(formatResponse.toolError).toHaveBeenCalledWith(expect.stringContaining("instead of an approval"))
+			expect(mockPushToolResult).toHaveBeenCalledTimes(1)
+		})
+
+		it("executes an allowlisted command when blanket deny stays engaged and the recheck approves", async () => {
+			// The inverse of the dwell-flip denials: blanket deny is engaged on
+			// both the ask-time snapshot and the fresh read, but the command
+			// rides the allowlist, so the fresh policy still approves and the
+			// execute-time re-check must fall through to execution — blanket
+			// engagement alone is not a denial.
+			const provider = await mockCline.providerRef.deref()
+			provider.getState.mockResolvedValue({
+				alwaysDenyUnapprovedCommands: true,
+				autoApprovalEnabled: true,
+				alwaysAllowExecute: true,
+				allowedCommands: ["echo"],
+				deniedCommands: [],
+				destructiveCommandGuardEnabled: false,
+				terminalShellIntegrationDisabled: true,
+			})
+			// The command auto-approves against this snapshot, so the ask resolves true.
+			mockAskApproval.mockResolvedValue(true)
+			const recheckSpy = vitest
+				.spyOn(autoApprovalModule, "checkAutoApproval")
+				.mockImplementation((args) => realCheckAutoApproval(args))
+
+			await executeCommandTool.handle(mockCline as Task, mockToolUse, {
+				askApproval: mockAskApproval,
+				handleError: mockHandleError,
+				pushToolResult: mockPushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			// The re-check genuinely ran against the fresh state — without this
+			// pin the assertions below could pass with the re-check skipped.
+			expect(recheckSpy).toHaveBeenCalledTimes(1)
+			expect(recheckSpy).toHaveBeenCalledWith(expect.objectContaining({ ask: "command", isProtected: false }))
+
+			// Approved: the command reaches the terminal and the pushed result is
+			// the execution output, not a denial or a retryable error. The
+			// TerminalRegistry assertion is the load-bearing one — the handler's
+			// intra-module call to `executeCommandInTerminal` is not intercepted
+			// by the spy, so the registry call is the real execution boundary.
+			expect(TerminalRegistry.getOrCreateTerminal).toHaveBeenCalledTimes(1)
+			expect(mockPushToolResult).toHaveBeenCalledTimes(1)
+			expect(mockPushToolResult).toHaveBeenCalledWith(
+				expect.stringContaining("Command executed in terminal within working directory"),
+			)
+			expect(mockCline.recordBlanketCommandDenial).not.toHaveBeenCalled()
+			expect(formatResponse.toolAutoDenied).not.toHaveBeenCalled()
+			expect(formatResponse.toolError).not.toHaveBeenCalled()
+		})
+
+		it("installs or updates DCG before evaluating an enabled command", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState.mockResolvedValue({
+				destructiveCommandGuardEnabled: true,
+				terminalShellIntegrationDisabled: true,
+			})
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(mockEnsureDcgInstalled).toHaveBeenCalledWith("/test/storage")
+			expect(mockRunDcg).toHaveBeenCalledWith("/test/storage/dcg", "echo test", "/test/workspace")
+		})
+
+		it("rejects a missing working directory before starting DCG", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			mockToolUse.params.cwd = "/missing/remote/workspace"
+			mockToolUse.nativeArgs = { command: "echo test", cwd: "/missing/remote/workspace" }
+			vi.mocked(fs.stat).mockRejectedValueOnce(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))
+			vi.mocked(formatResponse.toolError).mockReturnValueOnce("formatted missing-directory error")
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(formatResponse.toolError).toHaveBeenCalledExactlyOnceWith(
+				"Working directory '/missing/remote/workspace' does not exist.",
+			)
+			expect(mockPushToolResult).toHaveBeenCalledExactlyOnceWith("formatted missing-directory error")
+			expect(mockEnsureDcgInstalled).not.toHaveBeenCalled()
+			expect(mockRunDcg).not.toHaveBeenCalled()
+			expect(mockAskApproval).not.toHaveBeenCalled()
+			expect(mockCline.didToolFailInCurrentTurn).toBe(true)
+		})
+
+		it("rejects an existing file used as the working directory", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			mockToolUse.params.cwd = "/remote/workspace/file.txt"
+			mockToolUse.nativeArgs = { command: "echo test", cwd: "/remote/workspace/file.txt" }
+			vi.mocked(fs.stat).mockResolvedValueOnce({ isDirectory: () => false } as Stats)
+			vi.mocked(formatResponse.toolError).mockReturnValueOnce("formatted not-a-directory error")
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(fs.stat).toHaveBeenCalledWith("/remote/workspace/file.txt")
+			expect(fs.access).not.toHaveBeenCalled()
+			expect(formatResponse.toolError).toHaveBeenCalledExactlyOnceWith(
+				"Working directory '/remote/workspace/file.txt' is not a directory.",
+			)
+			expect(mockPushToolResult).toHaveBeenCalledExactlyOnceWith("formatted not-a-directory error")
+			expect(mockEnsureDcgInstalled).not.toHaveBeenCalled()
+			expect(mockRunDcg).not.toHaveBeenCalled()
+			expect(mockAskApproval).not.toHaveBeenCalled()
+			expect(mockCline.didToolFailInCurrentTurn).toBe(true)
+		})
+
+		it.each(["EACCES", "EPERM"])(
+			"rejects a working directory without search permission (%s) before starting DCG",
+			async (code) => {
+				const provider = await mockCline.providerRef.deref()
+				provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+				provider.contextProxy.getValue.mockReturnValue(true)
+				mockToolUse.params.cwd = "/remote/locked"
+				mockToolUse.nativeArgs = { command: "echo test", cwd: "/remote/locked" }
+				vi.mocked(fs.stat).mockResolvedValueOnce({ isDirectory: () => true } as Stats)
+				vi.mocked(fs.access).mockRejectedValueOnce(Object.assign(new Error(code), { code }))
+				vi.mocked(formatResponse.toolError).mockReturnValueOnce("formatted permission error")
+
+				await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+					askApproval: mockAskApproval as unknown as AskApproval,
+					handleError: mockHandleError as unknown as HandleError,
+					pushToolResult: mockPushToolResult as unknown as PushToolResult,
+					toolCallId: "test-tool-call-id",
+				})
+
+				expect(fs.access).toHaveBeenCalledWith("/remote/locked", fsConstants.X_OK)
+				expect(formatResponse.toolError).toHaveBeenCalledExactlyOnceWith(
+					"Working directory '/remote/locked' is not accessible (permission denied).",
+				)
+				expect(mockPushToolResult).toHaveBeenCalledExactlyOnceWith("formatted permission error")
+				// Neither DCG nor the terminal (which starts only after approval) may start.
+				expect(mockEnsureDcgInstalled).not.toHaveBeenCalled()
+				expect(mockRunDcg).not.toHaveBeenCalled()
+				expect(mockAskApproval).not.toHaveBeenCalled()
+				expect(mockCline.didToolFailInCurrentTurn).toBe(true)
+			},
+		)
+
+		it.each([
+			[true, "stat", "EIO"],
+			[true, "access", "ELOOP"],
+			[false, "stat", "ELOOP"],
+			[false, "access", "EIO"],
+		] as const)(
+			"preserves filesystem failures with DCG enabled=%s (%s, %s)",
+			async (dcgEnabled, operation, code) => {
+				const provider = await mockCline.providerRef.deref()
+				provider.contextProxy.getValue.mockReturnValue(dcgEnabled)
+				const message = `${code}: filesystem failure`
+				vi.mocked(fs[operation]).mockRejectedValueOnce(Object.assign(new Error(message), { code }))
+				const expected = `Unable to access working directory '/test/workspace': ${message}`
+				if (dcgEnabled) vi.mocked(formatResponse.toolError).mockReturnValueOnce(expected)
+
+				await executeCommandTool.handle(mockCline, mockToolUse, {
+					askApproval: mockAskApproval,
+					handleError: mockHandleError,
+					pushToolResult: mockPushToolResult,
+					toolCallId: "test-tool-call-id",
+				})
+
+				if (dcgEnabled) {
+					expect(formatResponse.toolError).toHaveBeenCalledExactlyOnceWith(expected)
+				}
+				expect(mockPushToolResult).toHaveBeenCalledExactlyOnceWith(expected)
+				expect(mockAskApproval).toHaveBeenCalledTimes(dcgEnabled ? 0 : 1)
+				expect(mockEnsureDcgInstalled).not.toHaveBeenCalled()
+				expect(mockRunDcg).not.toHaveBeenCalled()
+				expect(TerminalRegistry.getOrCreateTerminal).not.toHaveBeenCalled()
+				expect(mockCline.say).not.toHaveBeenCalledWith("shell_integration_warning")
+				expect(mockHandleError).not.toHaveBeenCalled()
+			},
+		)
+
+		it("fails closed when the DCG install or update fails", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState.mockResolvedValue({
+				destructiveCommandGuardEnabled: true,
+				terminalShellIntegrationDisabled: true,
+			})
+			mockEnsureDcgInstalled.mockRejectedValue(new Error("download failed"))
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(mockHandleError).toHaveBeenCalledWith(
+				"executing command",
+				expect.objectContaining({ message: "download failed" }),
+			)
+			expect(mockRunDcg).not.toHaveBeenCalled()
+			expect(mockAskApproval).not.toHaveBeenCalled()
+			expect(executeCommandModule.executeCommandInTerminal).not.toHaveBeenCalled()
+		})
+
+		it("fails closed when DCG is unavailable for the current platform", async () => {
+			const provider = await mockCline.providerRef.deref()
+			provider.context = { globalStorageUri: { fsPath: "/test/storage" } }
+			provider.contextProxy.getValue.mockReturnValue(true)
+			provider.getState.mockResolvedValue({
+				destructiveCommandGuardEnabled: true,
+				terminalShellIntegrationDisabled: true,
+			})
+			mockEnsureDcgInstalled.mockResolvedValue(undefined)
+
+			await executeCommandTool.handle(mockCline as unknown as Task, mockToolUse, {
+				askApproval: mockAskApproval as unknown as AskApproval,
+				handleError: mockHandleError as unknown as HandleError,
+				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
+			})
+
+			expect(mockHandleError).toHaveBeenCalledWith(
+				"executing command",
+				expect.objectContaining({ message: "errors.destructiveCommandGuard.unavailable" }),
+			)
+			expect(mockRunDcg).not.toHaveBeenCalled()
+			expect(mockAskApproval).not.toHaveBeenCalled()
+			expect(executeCommandModule.executeCommandInTerminal).not.toHaveBeenCalled()
+		})
+
 		it("should handle missing command parameter", async () => {
 			// Setup
 			mockToolUse.params.command = undefined
@@ -210,6 +935,7 @@ describe("executeCommandTool", () => {
 				askApproval: mockAskApproval as unknown as AskApproval,
 				handleError: mockHandleError as unknown as HandleError,
 				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
 			})
 
 			// Verify
@@ -231,6 +957,7 @@ describe("executeCommandTool", () => {
 				askApproval: mockAskApproval as unknown as AskApproval,
 				handleError: mockHandleError as unknown as HandleError,
 				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
 			})
 
 			// Verify
@@ -257,6 +984,7 @@ describe("executeCommandTool", () => {
 				askApproval: mockAskApproval as unknown as AskApproval,
 				handleError: mockHandleError as unknown as HandleError,
 				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
 			})
 
 			// Verify
@@ -336,7 +1064,7 @@ describe("executeCommandTool", () => {
 		})
 	})
 
-	describe("command_output ask policy", () => {
+	describe("foreground command completion", () => {
 		type MockProcess = Promise<void> & {
 			continue: ReturnType<typeof vitest.fn>
 			abort: ReturnType<typeof vitest.fn>
@@ -345,6 +1073,7 @@ describe("executeCommandTool", () => {
 		interface ControllableTerminal {
 			callbacks: RooTerminalCallbacks | undefined
 			proc: MockProcess
+			provider: string | undefined
 			resolveProcess: () => void
 		}
 
@@ -353,6 +1082,7 @@ describe("executeCommandTool", () => {
 			const state: ControllableTerminal = {
 				callbacks: undefined,
 				proc: undefined as unknown as MockProcess,
+				provider: undefined,
 				resolveProcess: () => {},
 			}
 			const processPromise = new Promise<void>((resolve) => {
@@ -364,13 +1094,18 @@ describe("executeCommandTool", () => {
 				continue: vitest.fn(() => state.resolveProcess()),
 				abort: vitest.fn(),
 			})
-			;(TerminalRegistry.getOrCreateTerminal as ReturnType<typeof vitest.fn>).mockResolvedValue({
-				runCommand: vitest.fn((_cmd: string, callbacks: RooTerminalCallbacks) => {
-					state.callbacks = callbacks
-					return state.proc
-				}),
-				getCurrentWorkingDirectory: vitest.fn().mockReturnValue("/test/workspace"),
-			})
+			;(TerminalRegistry.getOrCreateTerminal as ReturnType<typeof vitest.fn>).mockImplementation(
+				async (_cwd: string, _taskId: string, provider: string) => {
+					state.provider = provider
+					return {
+						runCommand: vitest.fn((_cmd: string, callbacks: RooTerminalCallbacks) => {
+							state.callbacks = callbacks
+							return state.proc
+						}),
+						getCurrentWorkingDirectory: vitest.fn().mockReturnValue("/test/workspace"),
+					}
+				},
+			)
 			return state
 		}
 
@@ -383,10 +1118,11 @@ describe("executeCommandTool", () => {
 				askApproval: mockAskApproval as unknown as AskApproval,
 				handleError: mockHandleError as unknown as HandleError,
 				pushToolResult: mockPushToolResult as unknown as PushToolResult,
+				toolCallId: "test-tool-call-id",
 			})
 		}
 
-		it("does not ask about command output when a short command emits output and exits normally", async () => {
+		it("waits for Inline Terminal completion after output instead of returning it to the agent", async () => {
 			vitest.useFakeTimers()
 			const terminal = await setupControllableTerminal()
 
@@ -396,131 +1132,102 @@ describe("executeCommandTool", () => {
 			const callbacks = terminal.callbacks!
 			const proc = terminal.proc as unknown as RooTerminalProcess
 
+			expect(terminal.provider).toBe("execa")
 			callbacks.onShellExecutionStarted!(1234, proc)
 			await callbacks.onLine("hello\n", proc)
+
+			// The former command-output prompt returned the tool after five seconds,
+			// allowing the next reasoning step to run before the exit status existed.
+			await vitest.advanceTimersByTimeAsync(6_000)
+			expect(mockCline.ask).not.toHaveBeenCalled()
+			expect(terminal.proc.continue).not.toHaveBeenCalled()
+
+			let toolResolved = false
+			void handlePromise.then(() => {
+				toolResolved = true
+			})
+			await vitest.advanceTimersByTimeAsync(0)
+			expect(toolResolved).toBe(false)
+
 			await callbacks.onCompleted!("hello\n", proc)
 			callbacks.onShellExecutionComplete!({ exitCode: 0 }, proc)
 			terminal.resolveProcess()
-
-			// Advance past the ask delay to prove the scheduled ask was cancelled
-			// on completion, not merely deferred beyond the test's runtime.
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS + 1_000)
+			await vitest.advanceTimersByTimeAsync(100)
 
 			await handlePromise
 
-			expect(mockCline.ask).not.toHaveBeenCalled()
 			expect(mockPushToolResult).toHaveBeenCalled()
 			const result = mockPushToolResult.mock.calls[0][0]
 			expect(result).toContain("hello")
 			expect(result).toContain("Exit code: 0")
 		})
 
-		it("asks about command output when the command is still running after the ask delay", async () => {
+		it("waits for shell-integrated terminal completion after output", async () => {
 			vitest.useFakeTimers()
-			mockCline.ask.mockResolvedValue({ response: "messageResponse", text: "keep going", images: undefined })
+			mockCline.providerRef.deref.mockResolvedValue({
+				contextProxy: { getValue: vitest.fn().mockReturnValue(false) },
+				getState: vitest.fn().mockResolvedValue({ terminalShellIntegrationDisabled: false }),
+				postMessageToWebview: vitest.fn().mockResolvedValue(undefined),
+			})
+			vitest.spyOn(Terminal, "isActiveShellCmdExe").mockReturnValue(false)
 			const terminal = await setupControllableTerminal()
 
-			const handlePromise = handleCommand("sleep 60")
+			const handlePromise = handleCommand("Write-Output hello")
 
 			await vitest.waitFor(() => expect(terminal.callbacks).toBeDefined())
 			const callbacks = terminal.callbacks!
 			const proc = terminal.proc as unknown as RooTerminalProcess
 
-			callbacks.onShellExecutionStarted!(1234, proc)
-			await callbacks.onLine("working...\n", proc)
-
-			// First output alone must not trigger the ask.
-			expect(mockCline.ask).not.toHaveBeenCalled()
-
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS)
-
-			expect(mockCline.ask).toHaveBeenCalledWith("command_output", "")
-			expect(terminal.proc.continue).toHaveBeenCalled()
-
-			// Further output after the ask must not schedule another ask.
-			await callbacks.onLine("still working...\n", proc)
-			expect(mockCline.ask).toHaveBeenCalledTimes(1)
-
-			// Let the command finish so the tool can resolve.
-			await callbacks.onCompleted!("working...\n", proc)
-			callbacks.onShellExecutionComplete!({ exitCode: 0 }, proc)
-			terminal.resolveProcess()
-			await vitest.advanceTimersByTimeAsync(100)
-
-			await handlePromise
-
-			expect(mockPushToolResult).toHaveBeenCalled()
-		})
-
-		it("anchors the ask delay to execution start so shell integration startup does not consume it", async () => {
-			vitest.useFakeTimers()
-			const terminal = await setupControllableTerminal()
-
-			const handlePromise = handleCommand("echo hello")
-
-			await vitest.waitFor(() => expect(terminal.callbacks).toBeDefined())
-			const callbacks = terminal.callbacks!
-			const proc = terminal.proc as unknown as RooTerminalProcess
-
-			// Simulate a cold terminal spending most of the grace period waiting
-			// for shell integration before the command actually starts.
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS - 2_000)
+			expect(terminal.provider).toBe("vscode")
 			callbacks.onShellExecutionStarted!(1234, proc)
 			await callbacks.onLine("hello\n", proc)
+			await vitest.advanceTimersByTimeAsync(6_000)
 
-			// Past the pre-runCommand anchor deadline but well within the window
-			// measured from execution start: still no ask.
-			await vitest.advanceTimersByTimeAsync(2_500)
 			expect(mockCline.ask).not.toHaveBeenCalled()
+			expect(terminal.proc.continue).not.toHaveBeenCalled()
 
 			await callbacks.onCompleted!("hello\n", proc)
 			callbacks.onShellExecutionComplete!({ exitCode: 0 }, proc)
 			terminal.resolveProcess()
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS + 1_000)
-
+			await vitest.advanceTimersByTimeAsync(100)
 			await handlePromise
 
-			expect(mockCline.ask).not.toHaveBeenCalled()
-			expect(mockPushToolResult).toHaveBeenCalled()
+			expect(mockPushToolResult.mock.calls[0][0]).toContain("Exit code: 0")
 		})
 
-		it("re-anchors a pending ask when execution start is reported after early output", async () => {
+		it("honors a terminal shell integration flip made during a pending approval", async () => {
 			vitest.useFakeTimers()
-			mockCline.ask.mockResolvedValue({ response: "messageResponse", text: "keep going", images: undefined })
+			const provider = await mockCline.providerRef.deref()
+			// The pre-ask snapshot must not pin terminal behavior: execution
+			// reads provider state again after approval and must honor the
+			// fresher value.
+			provider.getState
+				.mockResolvedValueOnce({ terminalShellIntegrationDisabled: true })
+				.mockResolvedValueOnce({ terminalShellIntegrationDisabled: false })
+			vitest.spyOn(Terminal, "isActiveShellCmdExe").mockReturnValue(false)
 			const terminal = await setupControllableTerminal()
 
-			const handlePromise = handleCommand("sleep 60")
+			const handlePromise = handleCommand("Write-Output hello")
 
 			await vitest.waitFor(() => expect(terminal.callbacks).toBeDefined())
+			// A stale pre-ask snapshot would have selected "execa"; the post-approval
+			// re-read sees shell integration enabled again and selects "vscode".
+			expect(terminal.provider).toBe("vscode")
+
 			const callbacks = terminal.callbacks!
 			const proc = terminal.proc as unknown as RooTerminalProcess
-
-			// Output arrives before the execution-started event (defensive case).
-			await callbacks.onLine("working...\n", proc)
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS - 2_000)
 			callbacks.onShellExecutionStarted!(1234, proc)
-
-			// The pending ask was rescheduled against the new anchor, so the old
-			// deadline passing must not fire it.
-			await vitest.advanceTimersByTimeAsync(2_500)
-			expect(mockCline.ask).not.toHaveBeenCalled()
-
-			// The ask must still fire at the re-anchored deadline — a version
-			// that cleared the old timer without rescheduling would fail here.
-			await vitest.advanceTimersByTimeAsync(2_500)
-			expect(mockCline.ask).toHaveBeenCalledWith("command_output", "")
-
-			// Let the command finish so the tool can resolve.
-			await callbacks.onCompleted!("working...\n", proc)
+			await callbacks.onLine("hello\n", proc)
+			await callbacks.onCompleted!("hello\n", proc)
 			callbacks.onShellExecutionComplete!({ exitCode: 0 }, proc)
+			terminal.resolveProcess()
 			await vitest.advanceTimersByTimeAsync(100)
-
 			await handlePromise
 
 			expect(mockPushToolResult).toHaveBeenCalled()
 		})
 
-		it("cancels a pending ask when the agent timeout moves the command to the background", async () => {
+		it("allows an explicit agent timeout to move a command to the background", async () => {
 			vitest.useFakeTimers()
 			const terminal = await setupControllableTerminal()
 
@@ -533,140 +1240,18 @@ describe("executeCommandTool", () => {
 			callbacks.onShellExecutionStarted!(1234, proc)
 			await callbacks.onLine("server starting...\n", proc)
 
-			// Agent timeout (2s) fires before the ask delay (5s).
+			// An explicit tool timeout is the only foreground escape route.
 			await vitest.advanceTimersByTimeAsync(2_000)
 			expect(terminal.proc.continue).toHaveBeenCalled()
 			expect(mockCline.supersedePendingAsk).toHaveBeenCalled()
 
-			// Output after the background transition must never schedule an ask.
 			await callbacks.onLine("listening...\n", proc)
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS + 1_000)
 			expect(mockCline.ask).not.toHaveBeenCalled()
 
 			await handlePromise
 
 			expect(mockPushToolResult).toHaveBeenCalled()
 			expect(mockPushToolResult.mock.calls[0][0]).toContain("still running")
-		})
-
-		it("falls back to the command dispatch time when execution start is never reported", async () => {
-			vitest.useFakeTimers()
-			mockCline.ask.mockResolvedValue({ response: "messageResponse", text: "keep going", images: undefined })
-			const terminal = await setupControllableTerminal()
-
-			const handlePromise = handleCommand("sleep 60")
-
-			await vitest.waitFor(() => expect(terminal.callbacks).toBeDefined())
-			const callbacks = terminal.callbacks!
-			const proc = terminal.proc as unknown as RooTerminalProcess
-
-			// No onShellExecutionStarted: the pre-runCommand anchor applies.
-			await callbacks.onLine("working...\n", proc)
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS)
-
-			expect(mockCline.ask).toHaveBeenCalledWith("command_output", "")
-
-			await callbacks.onCompleted!("working...\n", proc)
-			callbacks.onShellExecutionComplete!({ exitCode: 0 }, proc)
-			terminal.resolveProcess()
-			await vitest.advanceTimersByTimeAsync(100)
-
-			await handlePromise
-
-			expect(mockPushToolResult).toHaveBeenCalled()
-		})
-
-		it("swallows ask errors without failing the command", async () => {
-			vitest.useFakeTimers()
-			mockCline.ask.mockRejectedValue(new Error("Current ask promise was ignored"))
-			const terminal = await setupControllableTerminal()
-
-			const handlePromise = handleCommand("sleep 60")
-
-			await vitest.waitFor(() => expect(terminal.callbacks).toBeDefined())
-			const callbacks = terminal.callbacks!
-			const proc = terminal.proc as unknown as RooTerminalProcess
-
-			callbacks.onShellExecutionStarted!(1234, proc)
-			await callbacks.onLine("working...\n", proc)
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS)
-
-			expect(mockCline.ask).toHaveBeenCalledWith("command_output", "")
-			expect(terminal.proc.continue).not.toHaveBeenCalled()
-
-			await callbacks.onCompleted!("working...\n", proc)
-			callbacks.onShellExecutionComplete!({ exitCode: 0 }, proc)
-			terminal.resolveProcess()
-			await vitest.advanceTimersByTimeAsync(100)
-
-			await handlePromise
-
-			expect(mockPushToolResult).toHaveBeenCalled()
-			expect(mockPushToolResult.mock.calls[0][0]).toContain("Exit code: 0")
-		})
-
-		it("resolves before completion when the ask is answered without a message", async () => {
-			// Note: in production only messageResponse answers reach a
-			// command_output ask (Proceed/Kill route through terminalOperation);
-			// yesButtonClicked is synthetic here to pin the non-message branch.
-			vitest.useFakeTimers()
-			mockCline.ask.mockResolvedValue({ response: "yesButtonClicked", text: undefined, images: undefined })
-			const terminal = await setupControllableTerminal()
-
-			const handlePromise = handleCommand("sleep 60")
-
-			await vitest.waitFor(() => expect(terminal.callbacks).toBeDefined())
-			const callbacks = terminal.callbacks!
-			const proc = terminal.proc as unknown as RooTerminalProcess
-
-			callbacks.onShellExecutionStarted!(1234, proc)
-			await callbacks.onLine("working...\n", proc)
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS)
-
-			// Any ask answer backgrounds the command: the process is continued and
-			// the tool resolves without waiting for the command to complete.
-			// Note the process promise is never resolved in this test.
-			await vitest.advanceTimersByTimeAsync(100)
-			await handlePromise
-
-			expect(mockCline.ask).toHaveBeenCalledWith("command_output", "")
-			expect(terminal.proc.continue).toHaveBeenCalled()
-			expect(mockPushToolResult).toHaveBeenCalled()
-			expect(mockPushToolResult.mock.calls[0][0]).toContain("still running")
-
-			// Cleanup: let the command finish.
-			await callbacks.onCompleted!("working...\n", proc)
-			callbacks.onShellExecutionComplete!({ exitCode: 0 }, proc)
-		})
-
-		it("supersedes a pending ask when the command completes", async () => {
-			vitest.useFakeTimers()
-			mockCline.ask.mockReturnValue(new Promise(() => {}))
-			const terminal = await setupControllableTerminal()
-
-			const handlePromise = handleCommand("sleep 5")
-
-			await vitest.waitFor(() => expect(terminal.callbacks).toBeDefined())
-			const callbacks = terminal.callbacks!
-			const proc = terminal.proc as unknown as RooTerminalProcess
-
-			callbacks.onShellExecutionStarted!(1234, proc)
-			await callbacks.onLine("working...\n", proc)
-			await vitest.advanceTimersByTimeAsync(executeCommandModule.COMMAND_OUTPUT_ASK_DELAY_MS)
-
-			expect(mockCline.ask).toHaveBeenCalledWith("command_output", "")
-
-			// The command completes while the ask is still pending.
-			await callbacks.onCompleted!("working...\n", proc)
-			callbacks.onShellExecutionComplete!({ exitCode: 0 }, proc)
-			terminal.resolveProcess()
-			await vitest.advanceTimersByTimeAsync(100)
-
-			await handlePromise
-
-			expect(mockCline.supersedePendingAsk).toHaveBeenCalled()
-			expect(mockPushToolResult).toHaveBeenCalled()
-			expect(mockPushToolResult.mock.calls[0][0]).toContain("Exit code: 0")
 		})
 	})
 })

@@ -1,6 +1,11 @@
 // npx vitest run src/shared/__tests__/ProfileValidator.spec.ts
 
-import { providerIdentifiers, type ProviderSettings, type OrganizationAllowList } from "@roo-code/types"
+import {
+	providerIdentifiers,
+	retiredProviderIdentifiers,
+	type ProviderSettings,
+	type OrganizationAllowList,
+} from "@roo-code/types"
 
 import { ProfileValidator } from "../ProfileValidator"
 
@@ -26,6 +31,21 @@ describe("ProfileValidator", () => {
 			["ollama", { ollamaModelId: "model" }],
 			["requesty", { requestyModelId: "model" }],
 			["unbound", { unboundModelId: "model" }],
+			["poe", { apiModelId: "model" }],
+			["moonshot", { apiModelId: "model" }],
+			["kimiCode", { apiModelId: "model" }],
+			["minimax", { apiModelId: "model" }],
+			["mimo", { apiModelId: "model" }],
+			["openaiCodex", { apiModelId: "model" }],
+			["qwenCode", { apiModelId: "model" }],
+			["zai", { apiModelId: "model" }],
+			["baseten", { apiModelId: "model" }],
+			["geminiCli", { apiModelId: "model" }],
+			["vercelAiGateway", { vercelAiGatewayModelId: "model" }],
+			["zooGateway", { zooGatewayModelId: "model" }],
+			["nanogpt", { nanoGptModelId: "model" }],
+			["kenari", { kenariModelId: "model" }],
+			["opencodeGo", { opencodeGoModelId: "model" }],
 		])("resolves %s model fields through canonical identifiers", (identifierKey, profileSettings) => {
 			const canonicalIdentifier = providerIdentifiers[identifierKey as keyof typeof providerIdentifiers]
 			const modelId = "model"
@@ -79,7 +99,7 @@ describe("ProfileValidator", () => {
 				providers: {},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openai",
+				apiProvider: providerIdentifiers.openai,
 				openAiModelId: "gpt-4",
 			}
 
@@ -107,7 +127,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openai",
+				apiProvider: providerIdentifiers.openai,
 				openAiModelId: "gpt-4",
 			}
 
@@ -122,7 +142,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openai",
+				apiProvider: providerIdentifiers.openai,
 				openAiModelId: "any-model-id",
 			}
 
@@ -137,7 +157,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openai",
+				apiProvider: providerIdentifiers.openai,
 			}
 
 			expect(ProfileValidator.isProfileAllowed(profile, allowList)).toBe(false)
@@ -151,7 +171,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openai",
+				apiProvider: providerIdentifiers.openai,
 				openAiModelId: "gpt-4",
 			}
 
@@ -166,7 +186,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openai",
+				apiProvider: providerIdentifiers.openai,
 				openAiModelId: "gpt-4",
 			}
 
@@ -181,7 +201,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openai",
+				apiProvider: providerIdentifiers.openai,
 				openAiModelId: "gpt-4",
 			}
 
@@ -196,7 +216,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openai",
+				apiProvider: providerIdentifiers.openai,
 				openAiModelId: "gpt-4",
 			}
 
@@ -211,7 +231,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "anthropic",
+				apiProvider: providerIdentifiers.anthropic,
 				apiModelId: "claude-3-opus",
 			}
 
@@ -226,7 +246,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "ollama",
+				apiProvider: providerIdentifiers.ollama,
 				ollamaModelId: "llama3",
 			}
 
@@ -296,6 +316,21 @@ describe("ProfileValidator", () => {
 			expect(ProfileValidator.isProfileAllowed(profile, allowList)).toBe(true)
 		})
 
+		it.each([
+			["allows an allow-listed model", "copilot-gpt-3.5", true],
+			["blocks a model outside the allow-list", "copilot-other", false],
+		])("enforces the organization allow-list for the GitHub Copilot provider: %s", (_label, id, allowed) => {
+			const allowList: OrganizationAllowList = {
+				allowAll: false,
+				providers: { [providerIdentifiers.githubCopilot]: { allowAll: false, models: ["copilot-gpt-3.5"] } },
+			}
+			const profile: ProviderSettings = {
+				apiProvider: providerIdentifiers.githubCopilot,
+				vsCodeLmModelSelector: { vendor: "copilot", id },
+			}
+			expect(ProfileValidator.isProfileAllowed(profile, allowList)).toBe(allowed)
+		})
+
 		it("should extract lmStudioModelId for lmstudio provider", () => {
 			const allowList: OrganizationAllowList = {
 				allowAll: false,
@@ -304,7 +339,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "lmstudio",
+				apiProvider: providerIdentifiers.lmstudio,
 				lmStudioModelId: "lmstudio-model",
 			}
 
@@ -319,7 +354,7 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openrouter",
+				apiProvider: providerIdentifiers.openrouter,
 				openRouterModelId: "openrouter-model",
 			}
 
@@ -334,11 +369,83 @@ describe("ProfileValidator", () => {
 				},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "requesty",
+				apiProvider: providerIdentifiers.requesty,
 				requestyModelId: "requesty-model",
 			}
 
 			expect(ProfileValidator.isProfileAllowed(profile, allowList)).toBe(true)
+		})
+
+		it("enforces the model allow-list for the fake-ai provider", () => {
+			const allowList: OrganizationAllowList = {
+				allowAll: false,
+				providers: { [providerIdentifiers.fakeAi]: { allowAll: false, models: ["allowed-model"] } },
+			}
+
+			expect(
+				ProfileValidator.isProfileAllowed(
+					{ apiProvider: providerIdentifiers.fakeAi, apiModelId: "allowed-model" },
+					allowList,
+				),
+			).toBe(true)
+			expect(
+				ProfileValidator.isProfileAllowed(
+					{ apiProvider: providerIdentifiers.fakeAi, apiModelId: "other-model" },
+					allowList,
+				),
+			).toBe(false)
+		})
+
+		it("enforces the model allow-list for retired providers using legacy model ID precedence", () => {
+			// The removed local switch returned `undefined` for retired providers, so they
+			// could only pass via a provider-level `allowAll`. `getModelId()` resolves them
+			// through the legacy `modelIdKeys` precedence, so the model list now applies.
+			const allowList: OrganizationAllowList = {
+				allowAll: false,
+				providers: {
+					[retiredProviderIdentifiers.groq]: { allowAll: false, models: ["allowed-model"] },
+				},
+			}
+
+			expect(
+				ProfileValidator.isProfileAllowed(
+					{ apiProvider: retiredProviderIdentifiers.groq, requestyModelId: "allowed-model" },
+					allowList,
+				),
+			).toBe(true)
+			expect(
+				ProfileValidator.isProfileAllowed(
+					{ apiProvider: retiredProviderIdentifiers.groq, requestyModelId: "other-model" },
+					allowList,
+				),
+			).toBe(false)
+		})
+
+		it("fails closed when the profile does not satisfy the provider schema", () => {
+			// `getModelId()` validates the profile before reading the model field, so an
+			// invalid profile resolves no model. That must deny rather than bypass the
+			// model allow-list.
+			const profile = {
+				apiProvider: providerIdentifiers.openai,
+				openAiModelId: "gpt-4",
+				openAiExtraBody: "{not-json",
+			} as ProviderSettings
+
+			expect(
+				ProfileValidator.isProfileAllowed(profile, {
+					allowAll: false,
+					providers: { [providerIdentifiers.openai]: { allowAll: false, models: ["gpt-4"] } },
+				}),
+			).toBe(false)
+
+			// A provider-level `allowAll` still permits the profile, matching the
+			// missing-model fallback.
+			expect(
+				ProfileValidator.isProfileAllowed(profile, {
+					allowAll: false,
+					providers: { [providerIdentifiers.openai]: { allowAll: true } },
+				}),
+			).toBe(true)
 		})
 
 		it("should handle providers with undefined models list gracefully", () => {
@@ -361,7 +468,7 @@ describe("ProfileValidator", () => {
 				providers: {},
 			}
 			const profile: ProviderSettings = {
-				apiProvider: "openai",
+				apiProvider: providerIdentifiers.openai,
 				openAiModelId: "gpt-4",
 			}
 

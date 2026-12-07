@@ -8,6 +8,7 @@
  * Also supports legacy format for backward compatibility:
  * - Legacy format: { files: [{ path: string, lineRanges?: [...] }] }
  */
+import { markToolRejected } from "../task/toolExecutionContext"
 import path from "path"
 import * as fs from "fs/promises"
 import { isBinaryFile } from "isbinaryfile"
@@ -20,6 +21,7 @@ import { formatResponse } from "../prompts/responses"
 import { RecordSource } from "../context-tracking/FileContextTrackerTypes"
 import { isPathOutsideWorkspace } from "../../utils/pathUtils"
 import { getReadablePath } from "../../utils/path"
+import { resolveApprovalFileTarget } from "./helpers/approvalFileTarget"
 import { extractTextFromFile, addLineNumbers, getSupportedBinaryFormats } from "../../integrations/misc/extract-text"
 import { readWithIndentation, readWithSlice } from "../../integrations/misc/indentation-reader"
 import { DEFAULT_LINE_LIMIT } from "../prompts/tools/native-tools/read_file"
@@ -84,7 +86,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 	 * Execute new single-file format with slice/indentation mode support.
 	 */
 	private async executeNew(params: ReadFileParams, task: Task, callbacks: ToolCallbacks): Promise<void> {
-		const { pushToolResult } = callbacks
+		const { pushToolResult, toolCallId } = callbacks
 		const modelInfo = task.api.getModel().info
 		const filePath = params.path
 
@@ -163,7 +165,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 			}
 
 			// Phase 2: Request user approval
-			await this.requestApproval(task, filesToApprove, updateFileResult)
+			await this.requestApproval(task, toolCallId, filesToApprove, updateFileResult)
 
 			// Phase 3: Process approved files
 			const imageMemoryTracker = new ImageMemoryTracker()
@@ -322,7 +324,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 	To read more: Use the read_file tool with offset=${nextOffset} and limit=${limit}.
 	
 	${result.content}`
-		} else if (result.returnedLines === 0) {
+		} else if (result.returnedLines === 0 && result.totalLines === 0) {
 			output = "Note: File is empty"
 		}
 
@@ -426,6 +428,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 	 */
 	private async requestApproval(
 		task: Task,
+		toolCallId: string,
 		filesToApprove: FileResult[],
 		updateFileResult: (path: string, updates: Partial<FileResult>) => void,
 	): Promise<void> {
@@ -433,20 +436,21 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 
 		if (filesToApprove.length > 1) {
 			// Batch approval
-			const batchFiles = filesToApprove.map((fileResult) => {
-				const relPath = fileResult.path
-				const fullPath = path.resolve(task.cwd, relPath)
-				const isOutsideWorkspace = isPathOutsideWorkspace(fullPath)
-				const readablePath = getReadablePath(task.cwd, relPath)
+			const fileTargets = filesToApprove.map((fileResult) => resolveApprovalFileTarget(task.cwd, fileResult.path))
+			const batchFiles = filesToApprove.map((fileResult, index) => {
+				const { absolutePath, isOutsideWorkspace } = fileTargets[index]
+				const readablePath = getReadablePath(task.cwd, fileResult.path)
 
 				const lineSnippet = this.getLineSnippet(fileResult.entry!)
 				const key = `${readablePath}${lineSnippet ? ` (${lineSnippet})` : ""}`
 
-				return { path: readablePath, lineSnippet, isOutsideWorkspace, key, content: fullPath }
+				return { path: readablePath, lineSnippet, isOutsideWorkspace, key, content: absolutePath }
 			})
 
 			const completeMessage = JSON.stringify({ tool: "readFile", batchFiles } satisfies ClineSayTool)
-			const { response, text, images } = await task.ask("tool", completeMessage, false)
+			const { response, text, images } = await task.ask("tool", completeMessage, false, undefined, undefined, {
+				fileTargets,
+			})
 
 			if (response === "yesButtonClicked") {
 				if (text) await task.say("user_feedback", text, images)
@@ -455,7 +459,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 				})
 			} else if (response === "noButtonClicked") {
 				if (text) await task.say("user_feedback", text, images)
-				task.didRejectTool = true
+				markToolRejected(task, toolCallId)
 				filesToApprove.forEach((fr) => {
 					updateFileResult(fr.path, {
 						status: "denied",
@@ -485,9 +489,9 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 						}
 					})
 
-					if (hasAnyDenial) task.didRejectTool = true
+					if (hasAnyDenial) markToolRejected(task, toolCallId)
 				} catch {
-					task.didRejectTool = true
+					markToolRejected(task, toolCallId)
 					filesToApprove.forEach((fr) => {
 						updateFileResult(fr.path, {
 							status: "denied",
@@ -500,8 +504,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 			// Single file approval
 			const fileResult = filesToApprove[0]
 			const relPath = fileResult.path
-			const fullPath = path.resolve(task.cwd, relPath)
-			const isOutsideWorkspace = isPathOutsideWorkspace(fullPath)
+			const fileTarget = resolveApprovalFileTarget(task.cwd, relPath)
 			const lineSnippet = this.getLineSnippet(fileResult.entry!)
 
 			const startLine = this.getStartLine(fileResult.entry!)
@@ -509,17 +512,19 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 			const completeMessage = JSON.stringify({
 				tool: "readFile",
 				path: getReadablePath(task.cwd, relPath),
-				isOutsideWorkspace,
-				content: fullPath,
+				isOutsideWorkspace: fileTarget.isOutsideWorkspace,
+				content: fileTarget.absolutePath,
 				reason: lineSnippet,
 				startLine,
 			} satisfies ClineSayTool)
 
-			const { response, text, images } = await task.ask("tool", completeMessage, false)
+			const { response, text, images } = await task.ask("tool", completeMessage, false, undefined, undefined, {
+				fileTargets: [fileTarget],
+			})
 
 			if (response !== "yesButtonClicked") {
 				if (text) await task.say("user_feedback", text, images)
-				task.didRejectTool = true
+				markToolRejected(task, toolCallId)
 				updateFileResult(relPath, {
 					status: "denied",
 					nativeContent: `File: ${relPath}\nStatus: Denied by user`,
@@ -650,7 +655,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 		const fullPath = filePath ? path.resolve(task.cwd, filePath) : ""
 		const sharedMessageProps: ClineSayTool = {
 			tool: "readFile",
-			path: getReadablePath(task.cwd, filePath),
+			path: filePath ? getReadablePath(task.cwd, filePath) : "",
 			isOutsideWorkspace: filePath ? isPathOutsideWorkspace(fullPath) : false,
 		}
 		const partialMessage = JSON.stringify({
@@ -665,7 +670,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 	 * This handles the old format: { files: [{ path: string, lineRanges?: [...] }] }
 	 */
 	private async executeLegacy(fileEntries: FileEntry[], task: Task, callbacks: ToolCallbacks): Promise<void> {
-		const { pushToolResult } = callbacks
+		const { pushToolResult, toolCallId } = callbacks
 		const modelInfo = task.api.getModel().info
 
 		if (!fileEntries || fileEntries.length === 0) {
@@ -683,7 +688,8 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 
 		for (const entry of fileEntries) {
 			const relPath = entry.path
-			const fullPath = path.resolve(task.cwd, relPath)
+			const fileTarget = resolveApprovalFileTarget(task.cwd, relPath)
+			const fullPath = fileTarget.absolutePath
 
 			// RooIgnore validation
 			const accessAllowed = task.rooIgnoreController?.validateAccess(relPath)
@@ -697,7 +703,6 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 			}
 
 			// Request approval for single file
-			const isOutsideWorkspace = isPathOutsideWorkspace(fullPath)
 			let lineSnippet = ""
 			if (entry.lineRanges && entry.lineRanges.length > 0) {
 				const ranges = entry.lineRanges.map((range: LineRange) => `(lines ${range.start}-${range.end})`)
@@ -707,16 +712,18 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 			const completeMessage = JSON.stringify({
 				tool: "readFile",
 				path: getReadablePath(task.cwd, relPath),
-				isOutsideWorkspace,
-				content: fullPath,
+				isOutsideWorkspace: fileTarget.isOutsideWorkspace,
+				content: fileTarget.absolutePath,
 				reason: lineSnippet || undefined,
 			} satisfies ClineSayTool)
 
-			const { response, text, images } = await task.ask("tool", completeMessage, false)
+			const { response, text, images } = await task.ask("tool", completeMessage, false, undefined, undefined, {
+				fileTargets: [fileTarget],
+			})
 
 			if (response !== "yesButtonClicked") {
 				if (text) await task.say("user_feedback", text, images)
-				task.didRejectTool = true
+				markToolRejected(task, toolCallId)
 				results.push(`File: ${relPath}\nStatus: Denied by user`)
 				continue
 			}

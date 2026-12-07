@@ -13,7 +13,9 @@ import { Anthropic } from "@anthropic-ai/sdk"
 import OpenAI from "openai"
 
 import { VercelAiGatewayHandler } from "../vercel-ai-gateway"
-import { ApiHandlerOptions } from "../../../shared/api"
+import { makeApiHandlerOptions } from "../../../test-utils/api"
+import { asyncStreamFrom, collectStream } from "../../../test-utils/stream"
+import { clearAllMocks } from "../../../test-utils/reset"
 import { vercelAiGatewayDefaultModelId, VERCEL_AI_GATEWAY_DEFAULT_TEMPERATURE } from "@roo-code/types"
 
 // Mock dependencies
@@ -48,6 +50,18 @@ vitest.mock("../fetchers/modelCache", () => ({
 				cacheWritesPrice: 12.5,
 				cacheReadsPrice: 1,
 				description: "Claude Fable 5",
+			},
+			"anthropic/claude-fable-5.1": {
+				maxTokens: 128000,
+				contextWindow: 1000000,
+				supportsImages: true,
+				supportsPromptCache: true,
+				supportsTemperature: false,
+				inputPrice: 10,
+				outputPrice: 50,
+				cacheWritesPrice: 12.5,
+				cacheReadsPrice: 0.25,
+				description: "Claude Fable 5.1",
 			},
 			"anthropic/claude-sonnet-5": {
 				maxTokens: 128000,
@@ -84,6 +98,22 @@ vitest.mock("../fetchers/modelCache", () => ({
 				cacheReadsPrice: 0.1,
 				description: "Claude 3.5 Haiku",
 			},
+			// The real gateway catalog never sets `promptCacheTtlSupport`, so this row
+			// exists only to inject the capability the accept path needs. It is kept
+			// separate from the shared haiku row so the reject-path test keeps a model
+			// with no TTL capability.
+			"anthropic/claude-3.5-sonnet": {
+				maxTokens: 8192,
+				contextWindow: 200000,
+				supportsImages: true,
+				supportsPromptCache: true,
+				promptCacheTtlSupport: ["1h"],
+				inputPrice: 3,
+				outputPrice: 15,
+				cacheWritesPrice: 3.75,
+				cacheReadsPrice: 0.3,
+				description: "Claude 3.5 Sonnet",
+			},
 			"openai/gpt-4o": {
 				maxTokens: 16000,
 				contextWindow: 128000,
@@ -95,7 +125,21 @@ vitest.mock("../fetchers/modelCache", () => ({
 				cacheReadsPrice: 0.25,
 				description: "GPT-4o",
 			},
+			"openai/gpt-6-astra": {
+				maxTokens: 128000,
+				contextWindow: 1050000,
+				supportsImages: true,
+				supportsPromptCache: true,
+				supportsReasoningEffort: ["low", "medium", "high", "xhigh", "max"],
+				requiredReasoningEffort: true,
+				reasoningEffort: "medium",
+				supportsTemperature: false,
+			},
 		})
+	}),
+	refreshModels: vitest.fn(async (options, handler) => {
+		const { getModels } = await import("../fetchers/modelCache")
+		return getModels(options, handler)
 	}),
 	getModelsFromCache: vitest.fn().mockReturnValue(undefined),
 }))
@@ -125,13 +169,13 @@ const mockConstructor = vitest.fn()
 })
 
 describe("VercelAiGatewayHandler", () => {
-	const mockOptions: ApiHandlerOptions = {
+	const mockOptions = makeApiHandlerOptions({
 		vercelAiGatewayApiKey: "test-key",
 		vercelAiGatewayModelId: "anthropic/claude-sonnet-4",
-	}
+	})
 
 	beforeEach(() => {
-		vitest.clearAllMocks()
+		clearAllMocks()
 		mockCreate.mockClear()
 		mockConstructor.mockClear()
 	})
@@ -180,9 +224,9 @@ describe("VercelAiGatewayHandler", () => {
 
 	describe("createMessage", () => {
 		beforeEach(() => {
-			mockCreate.mockImplementation(async () => ({
-				[Symbol.asyncIterator]: async function* () {
-					yield {
+			mockCreate.mockImplementation(async () =>
+				asyncStreamFrom([
+					{
 						choices: [
 							{
 								delta: { content: "Test response" },
@@ -190,8 +234,8 @@ describe("VercelAiGatewayHandler", () => {
 							},
 						],
 						usage: null,
-					}
-					yield {
+					},
+					{
 						choices: [
 							{
 								delta: {},
@@ -208,9 +252,9 @@ describe("VercelAiGatewayHandler", () => {
 							},
 							cost: 0.005,
 						},
-					}
-				},
-			}))
+					},
+				]),
+			)
 		})
 
 		it("streams text content correctly", async () => {
@@ -219,10 +263,7 @@ describe("VercelAiGatewayHandler", () => {
 			const messages: Anthropic.Messages.MessageParam[] = [{ role: "user", content: "Hello" }]
 
 			const stream = handler.createMessage(systemPrompt, messages)
-			const chunks = []
-			for await (const chunk of stream) {
-				chunks.push(chunk)
-			}
+			const chunks = await collectStream(stream)
 
 			expect(chunks).toHaveLength(2)
 			expect(chunks[0]).toEqual({
@@ -240,50 +281,44 @@ describe("VercelAiGatewayHandler", () => {
 		})
 
 		it("throws the upstream reason when an in-stream error chunk is received", async () => {
-			mockCreate.mockImplementation(async () => ({
-				[Symbol.asyncIterator]: async function* () {
-					yield {
+			mockCreate.mockImplementation(async () =>
+				asyncStreamFrom([
+					{
 						error: {
 							message: "Too many requests, please wait before trying again",
 							code: 429,
 						},
-					}
-				},
-			}))
+					},
+				]),
+			)
 
 			const handler = new VercelAiGatewayHandler(mockOptions)
 			const stream = handler.createMessage("You are a helpful assistant.", [{ role: "user", content: "Hello" }])
 
 			await expect(async () => {
-				for await (const _chunk of stream) {
-					// drain
-				}
+				await collectStream(stream)
 			}).rejects.toThrow("Too many requests, please wait before trying again")
 		})
 
 		it("throws a default message when an in-stream error chunk has no message", async () => {
-			mockCreate.mockImplementation(async () => ({
-				[Symbol.asyncIterator]: async function* () {
-					yield { error: {} }
-				},
-			}))
+			mockCreate.mockImplementation(async () => asyncStreamFrom([{ error: {} }]))
 
 			const handler = new VercelAiGatewayHandler(mockOptions)
 			const stream = handler.createMessage("You are a helpful assistant.", [{ role: "user", content: "Hello" }])
 
 			await expect(async () => {
-				for await (const _chunk of stream) {
-					// drain
-				}
+				await collectStream(stream)
 			}).rejects.toThrow("Vercel AI Gateway stream error")
 		})
 
 		it("uses correct temperature from options", async () => {
 			const customTemp = 0.5
-			const handler = new VercelAiGatewayHandler({
-				...mockOptions,
-				modelTemperature: customTemp,
-			})
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					modelTemperature: customTemp,
+				}),
+			)
 
 			const systemPrompt = "You are a helpful assistant."
 			const messages: Anthropic.Messages.MessageParam[] = [{ role: "user", content: "Hello" }]
@@ -313,10 +348,12 @@ describe("VercelAiGatewayHandler", () => {
 		})
 
 		it("omits temperature for Claude Fable 5", async () => {
-			const handler = new VercelAiGatewayHandler({
-				...mockOptions,
-				vercelAiGatewayModelId: "anthropic/claude-fable-5",
-			})
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					vercelAiGatewayModelId: "anthropic/claude-fable-5",
+				}),
+			)
 
 			await handler.createMessage("You are a helpful assistant.", [{ role: "user", content: "Hello" }]).next()
 
@@ -329,11 +366,31 @@ describe("VercelAiGatewayHandler", () => {
 			)
 		})
 
+		it("omits temperature for Claude Fable 5.1", async () => {
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					vercelAiGatewayModelId: "anthropic/claude-fable-5.1",
+				}),
+			)
+
+			await collectStream(handler.createMessage("system prompt", [{ role: "user", content: "test" }]))
+
+			expect(mockCreate).toHaveBeenCalledWith(
+				expect.objectContaining({
+					model: "anthropic/claude-fable-5.1",
+					temperature: undefined,
+				}),
+			)
+		})
+
 		it("omits temperature for Claude Sonnet 5", async () => {
-			const handler = new VercelAiGatewayHandler({
-				...mockOptions,
-				vercelAiGatewayModelId: "anthropic/claude-sonnet-5",
-			})
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					vercelAiGatewayModelId: "anthropic/claude-sonnet-5",
+				}),
+			)
 
 			await handler.createMessage("You are a helpful assistant.", [{ role: "user", content: "Hello" }]).next()
 
@@ -348,10 +405,12 @@ describe("VercelAiGatewayHandler", () => {
 		})
 
 		it("omits temperature for Claude Opus 5", async () => {
-			const handler = new VercelAiGatewayHandler({
-				...mockOptions,
-				vercelAiGatewayModelId: "anthropic/claude-opus-5",
-			})
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					vercelAiGatewayModelId: "anthropic/claude-opus-5",
+				}),
+			)
 
 			await handler.createMessage("You are a helpful assistant.", [{ role: "user", content: "Hello" }]).next()
 
@@ -365,12 +424,38 @@ describe("VercelAiGatewayHandler", () => {
 			expect(call.max_completion_tokens).toBe(128000)
 		})
 
+		it.each([
+			["max", "max"],
+			["none", "medium"],
+		] as const)("uses safe Astra request parameters for %s reasoning", async (reasoningEffort, expectedEffort) => {
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					vercelAiGatewayModelId: "openai/gpt-6-astra",
+					modelTemperature: 0.7,
+					reasoningEffort,
+				}),
+			)
+
+			await handler.createMessage("You are a helpful assistant.", [{ role: "user", content: "Hello" }]).next()
+
+			const call = mockCreate.mock.calls[mockCreate.mock.calls.length - 1][0]
+			expect(call).toMatchObject({
+				model: "openai/gpt-6-astra",
+				max_completion_tokens: 128000,
+				reasoning_effort: expectedEffort,
+			})
+			expect(call.temperature).toBeUndefined()
+		})
+
 		it("adds cache breakpoints for supported models", async () => {
 			const { addCacheBreakpoints } = await import("../../transform/caching/vercel-ai-gateway")
-			const handler = new VercelAiGatewayHandler({
-				...mockOptions,
-				vercelAiGatewayModelId: "anthropic/claude-3.5-haiku",
-			})
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					vercelAiGatewayModelId: "anthropic/claude-3.5-haiku",
+				}),
+			)
 
 			const systemPrompt = "You are a helpful assistant."
 			const messages: Anthropic.Messages.MessageParam[] = [{ role: "user", content: "Hello" }]
@@ -378,6 +463,47 @@ describe("VercelAiGatewayHandler", () => {
 			await handler.createMessage(systemPrompt, messages).next()
 
 			expect(addCacheBreakpoints).toHaveBeenCalled()
+		})
+
+		it("does not emit a ttl for a gateway model with no TTL capability", async () => {
+			// The gateway catalog is fetched at runtime and carries no TTL capability,
+			// so a 1h knob must fail closed (ADR-0006 I2).
+			const { addCacheBreakpoints } = await import("../../transform/caching/vercel-ai-gateway")
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					vercelAiGatewayModelId: "anthropic/claude-3.5-haiku",
+					promptCacheTtl: "1h",
+				}),
+			)
+
+			await handler.createMessage("You are a helpful assistant.", [{ role: "user", content: "Hello" }]).next()
+
+			// `addCacheBreakpoints` is file-mocked, so the request body never receives
+			// `cache_control` and `JSON.stringify(mockCreate...)` cannot see the TTL.
+			// The TTL only exists as the third argument to the mocked call.
+			expect(addCacheBreakpoints).toHaveBeenCalled()
+			const lastCall = vitest.mocked(addCacheBreakpoints).mock.calls.at(-1)
+			expect(lastCall).toBeDefined()
+			expect(lastCall![2]).toBeUndefined()
+		})
+
+		it("passes the resolved ttl for a gateway model with 1h TTL capability", async () => {
+			// The runtime catalog never sets `promptCacheTtlSupport`, so the accept path is
+			// only reachable with an injected capability. The dedicated catalog row keeps
+			// the reject-path model capability-free.
+			const { addCacheBreakpoints } = await import("../../transform/caching/vercel-ai-gateway")
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					vercelAiGatewayModelId: "anthropic/claude-3.5-sonnet",
+					promptCacheTtl: "1h",
+				}),
+			)
+
+			await handler.createMessage("You are a helpful assistant.", [{ role: "user", content: "Hello" }]).next()
+
+			expect(vitest.mocked(addCacheBreakpoints).mock.calls.at(-1)![2]).toBe("1h")
 		})
 
 		it("sets correct max_completion_tokens", async () => {
@@ -401,10 +527,7 @@ describe("VercelAiGatewayHandler", () => {
 			const messages: Anthropic.Messages.MessageParam[] = [{ role: "user", content: "Hello" }]
 
 			const stream = handler.createMessage(systemPrompt, messages)
-			const chunks = []
-			for await (const chunk of stream) {
-				chunks.push(chunk)
-			}
+			const chunks = await collectStream(stream)
 
 			const usageChunk = chunks.find((chunk) => chunk.type === "usage")
 			expect(usageChunk).toEqual({
@@ -436,18 +559,18 @@ describe("VercelAiGatewayHandler", () => {
 			]
 
 			beforeEach(() => {
-				mockCreate.mockImplementation(async () => ({
-					[Symbol.asyncIterator]: async function* () {
-						yield {
+				mockCreate.mockImplementation(async () =>
+					asyncStreamFrom([
+						{
 							choices: [
 								{
 									delta: {},
 									index: 0,
 								},
 							],
-						}
-					},
-				}))
+						},
+					]),
+				)
 			})
 
 			it("should include tools when provided", async () => {
@@ -525,9 +648,9 @@ describe("VercelAiGatewayHandler", () => {
 			})
 
 			it("should yield tool_call_partial chunks when streaming tool calls", async () => {
-				mockCreate.mockImplementation(async () => ({
-					[Symbol.asyncIterator]: async function* () {
-						yield {
+				mockCreate.mockImplementation(async () =>
+					asyncStreamFrom([
+						{
 							choices: [
 								{
 									delta: {
@@ -545,8 +668,8 @@ describe("VercelAiGatewayHandler", () => {
 									index: 0,
 								},
 							],
-						}
-						yield {
+						},
+						{
 							choices: [
 								{
 									delta: {
@@ -562,8 +685,8 @@ describe("VercelAiGatewayHandler", () => {
 									index: 0,
 								},
 							],
-						}
-						yield {
+						},
+						{
 							choices: [
 								{
 									delta: {},
@@ -574,9 +697,9 @@ describe("VercelAiGatewayHandler", () => {
 								prompt_tokens: 10,
 								completion_tokens: 5,
 							},
-						}
-					},
-				}))
+						},
+					]),
+				)
 
 				const handler = new VercelAiGatewayHandler(mockOptions)
 
@@ -585,10 +708,7 @@ describe("VercelAiGatewayHandler", () => {
 					tools: testTools,
 				})
 
-				const chunks = []
-				for await (const chunk of stream) {
-					chunks.push(chunk)
-				}
+				const chunks = await collectStream(stream)
 
 				const toolCallChunks = chunks.filter((chunk) => chunk.type === "tool_call_partial")
 				expect(toolCallChunks).toHaveLength(2)
@@ -663,10 +783,12 @@ describe("VercelAiGatewayHandler", () => {
 
 		it("uses custom temperature for completion", async () => {
 			const customTemp = 0.8
-			const handler = new VercelAiGatewayHandler({
-				...mockOptions,
-				modelTemperature: customTemp,
-			})
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					modelTemperature: customTemp,
+				}),
+			)
 
 			await handler.completePrompt("Test prompt")
 
@@ -710,11 +832,13 @@ describe("VercelAiGatewayHandler", () => {
 
 	describe("temperature support", () => {
 		it("applies temperature for supported models", async () => {
-			const handler = new VercelAiGatewayHandler({
-				...mockOptions,
-				vercelAiGatewayModelId: "anthropic/claude-sonnet-4",
-				modelTemperature: 0.9,
-			})
+			const handler = new VercelAiGatewayHandler(
+				makeApiHandlerOptions({
+					...mockOptions,
+					vercelAiGatewayModelId: "anthropic/claude-sonnet-4",
+					modelTemperature: 0.9,
+				}),
+			)
 
 			await handler.completePrompt("Test")
 
@@ -723,6 +847,13 @@ describe("VercelAiGatewayHandler", () => {
 					temperature: 0.9,
 				}),
 			)
+		})
+	})
+
+	describe("model catalog", () => {
+		it("reports its cache scope", () => {
+			const handler = new VercelAiGatewayHandler(mockOptions)
+			expect(handler.getModelCacheScope()).toEqual({ urlScoped: false, keyScoped: false, authScoped: false })
 		})
 	})
 })

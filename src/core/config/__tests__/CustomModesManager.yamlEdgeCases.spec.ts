@@ -8,11 +8,11 @@ import * as fs from "fs/promises"
 import * as yaml from "yaml"
 import * as vscode from "vscode"
 
-import type { ModeConfig } from "@roo-code/types"
-
 import { fileExistsAtPath } from "../../../utils/fs"
 import { getWorkspacePath } from "../../../utils/path"
 import { GlobalFileNames } from "../../../shared/globalFileNames"
+import { clearAllMocks } from "../../../test-utils/reset"
+import { makeExtensionContext, makeUri } from "../../../test-utils/vscode"
 
 import { CustomModesManager } from "../CustomModesManager"
 
@@ -52,19 +52,10 @@ describe("CustomModesManager - YAML Edge Cases", () => {
 
 	beforeEach(() => {
 		mockOnUpdate = vi.fn()
-		mockContext = {
-			globalState: {
-				get: vi.fn(),
-				update: vi.fn(),
-				keys: vi.fn(() => []),
-				setKeysForSync: vi.fn(),
-			},
-			globalStorageUri: {
-				fsPath: mockStoragePath,
-			},
-		} as unknown as vscode.ExtensionContext
+		mockContext = makeExtensionContext({ globalStorageUri: makeUri(mockStoragePath) })
+		mockContext.globalState.setKeysForSync = vi.fn()
 
-		mockWorkspaceFolders = [{ uri: { fsPath: "/mock/workspace" } }]
+		mockWorkspaceFolders = [{ uri: makeUri("/mock/workspace") }]
 		;(vscode.workspace as any).workspaceFolders = mockWorkspaceFolders
 		;(vscode.workspace.onDidSaveTextDocument as Mock).mockReturnValue({ dispose: vi.fn() })
 		;(getWorkspacePath as Mock).mockReturnValue("/mock/workspace")
@@ -92,7 +83,7 @@ describe("CustomModesManager - YAML Edge Cases", () => {
 	})
 
 	afterEach(() => {
-		vi.clearAllMocks()
+		clearAllMocks()
 	})
 
 	describe("BOM (Byte Order Mark) handling", () => {

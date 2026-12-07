@@ -27,7 +27,6 @@ import { createVSCodeAPI, IExtensionHost, ExtensionHostEventMap, setRuntimeConfi
 import { DebugLogger, setDebugLogEnabled } from "@roo-code/core/cli"
 
 import { DEFAULT_FLAGS, type SupportedProvider } from "@/types/index.js"
-import type { User } from "@/lib/sdk/index.js"
 import { getProviderSettings } from "@/lib/utils/provider.js"
 import { createEphemeralStorageDir } from "@/lib/storage/index.js"
 
@@ -67,7 +66,6 @@ export interface ExtensionHostOptions {
 	mode: string
 	reasoningEffort?: ReasoningEffortExtended | "unspecified" | "disabled"
 	consecutiveMistakeLimit?: number
-	user: User | null
 	provider: SupportedProvider
 	apiKey?: string
 	model: string
@@ -120,6 +118,7 @@ export class ExtensionHost extends EventEmitter implements ExtensionHostInterfac
 	private vscode: ReturnType<typeof createVSCodeAPI> | null = null
 	private extensionModule: ExtensionModule | null = null
 	private extensionAPI: unknown = null
+	private readonly requireApproval: boolean
 	private options: ExtensionHostOptions
 	private isReady = false
 	private messageListener: ((message: ExtensionMessage) => void) | null = null
@@ -176,6 +175,7 @@ export class ExtensionHost extends EventEmitter implements ExtensionHostInterfac
 		super()
 
 		this.options = options
+		this.requireApproval = !options.nonInteractive
 		// Mark this process as CLI runtime so extension code can apply
 		// CLI-specific behavior without affecting VS Code desktop usage.
 		this.previousCliRuntimeEnv = process.env.ROO_CLI_RUNTIME
@@ -526,7 +526,11 @@ export class ExtensionHost extends EventEmitter implements ExtensionHostInterfac
 			type: "newTask",
 			text: prompt,
 			taskId,
-			taskConfiguration: configuration,
+			// Task input must not weaken the operator's manual-approval policy.
+			taskConfiguration:
+				configuration && this.requireApproval
+					? { ...configuration, autoApprovalEnabled: false }
+					: configuration,
 			...(images !== undefined ? { images } : {}),
 		})
 		return this.waitForTaskCompletion()

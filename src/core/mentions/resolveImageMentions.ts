@@ -1,6 +1,7 @@
 import * as path from "path"
 
 import { mentionRegexGlobal, unescapeSpaces } from "../../shared/context-mentions"
+import { getImageMimeType, isSupportedImageMimeType } from "../../utils/imageMime"
 import {
 	isSupportedImageFormat,
 	readImageAsDataUrlWithBuffer,
@@ -50,8 +51,11 @@ function dedupePreserveOrder(values: string[]): string[] {
  * Resolves local image file mentions like `@/path/to/image.png` found in `text` into `data:image/...;base64,...`
  * and appends them to the outgoing `images` array.
  *
- * Behavior matches the read_file tool:
- * - Supports the same image formats: png, jpg, jpeg, gif, webp, svg, bmp, ico, tiff, avif
+ * Recognizes the same image extensions as the read_file tool, but only appends images
+ * supported by the shared image-block contract (JPEG, PNG, GIF, and WebP).
+ * Other image MIME types are skipped without changing the original text.
+ *
+ * Like the read_file tool:
  * - Respects per-file size limits (default 5MB)
  * - Respects total memory limits (default 20MB)
  * - Skips images if model doesn't support them
@@ -66,7 +70,7 @@ export async function resolveImageMentions({
 	maxImageFileSize = DEFAULT_MAX_IMAGE_FILE_SIZE_MB,
 	maxTotalImageSize = DEFAULT_MAX_TOTAL_IMAGE_SIZE_MB,
 }: ResolveImageMentionsOptions): Promise<ResolveImageMentionsResult> {
-	const existingImages = Array.isArray(images) ? images : []
+	const existingImages = Array.isArray(images) ? dedupePreserveOrder(images) : []
 	if (existingImages.length >= MAX_IMAGES_PER_MESSAGE) {
 		return { text, images: existingImages.slice(0, MAX_IMAGES_PER_MESSAGE) }
 	}
@@ -96,6 +100,7 @@ export async function resolveImageMentions({
 
 	const imageMemoryTracker = new ImageMemoryTracker()
 	const newImages: string[] = []
+	const seenPaths = new Set<string>()
 
 	for (const mention of imageMentions) {
 		if (existingImages.length + newImages.length >= MAX_IMAGES_PER_MESSAGE) {
@@ -104,6 +109,11 @@ export async function resolveImageMentions({
 
 		const relPath = unescapeSpaces(mention.slice(1))
 		const absPath = path.resolve(cwd, relPath)
+		// A repeated path is read once. Check it before the validation and the read.
+		if (seenPaths.has(absPath)) {
+			continue
+		}
+		seenPaths.add(absPath)
 		if (!isPathWithinCwd(absPath, cwd)) {
 			continue
 		}
@@ -128,6 +138,14 @@ export async function resolveImageMentions({
 			}
 
 			const { dataUrl } = await readImageAsDataUrlWithBuffer(absPath)
+			if (!isSupportedImageMimeType(getImageMimeType(dataUrl))) {
+				// Fail-soft: skip formats unsupported by the shared image-block contract.
+				continue
+			}
+			// An image that is already attached takes no slot, so a kept mention cannot crowd out a new one.
+			if (existingImages.includes(dataUrl) || newImages.includes(dataUrl)) {
+				continue
+			}
 			newImages.push(dataUrl)
 
 			// Track memory usage

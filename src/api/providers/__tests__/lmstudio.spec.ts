@@ -1,4 +1,6 @@
 // Mock OpenAI client - must come before other imports
+import { asyncStreamFrom, collectStream } from "../../../test-utils/stream"
+
 const mockCreate = vi.fn()
 vi.mock("openai", () => {
 	return {
@@ -26,32 +28,30 @@ vi.mock("openai", () => {
 								}
 							}
 
-							return {
-								[Symbol.asyncIterator]: async function* () {
-									yield {
-										choices: [
-											{
-												delta: { content: "Test response" },
-												index: 0,
-											},
-										],
-										usage: null,
-									}
-									yield {
-										choices: [
-											{
-												delta: {},
-												index: 0,
-											},
-										],
-										usage: {
-											prompt_tokens: 10,
-											completion_tokens: 5,
-											total_tokens: 15,
+							return asyncStreamFrom([
+								{
+									choices: [
+										{
+											delta: { content: "Test response" },
+											index: 0,
 										},
-									}
+									],
+									usage: null,
 								},
-							}
+								{
+									choices: [
+										{
+											delta: {},
+											index: 0,
+										},
+									],
+									usage: {
+										prompt_tokens: 10,
+										completion_tokens: 5,
+										total_tokens: 15,
+									},
+								},
+							])
 						}),
 					},
 				},
@@ -62,8 +62,21 @@ vi.mock("openai", () => {
 
 import type { Anthropic } from "@anthropic-ai/sdk"
 
+import { providerIdentifiers } from "@roo-code/types"
+
 import { LmStudioHandler } from "../lm-studio"
 import type { ApiHandlerOptions } from "../../../shared/api"
+import { withSettleGuard } from "../../../test-utils/settle-guard"
+
+const { mockGetModels, mockGetModelsFromCache } = vi.hoisted(() => ({
+	mockGetModels: vi.fn(),
+	mockGetModelsFromCache: vi.fn(),
+}))
+
+vi.mock("../fetchers/modelCache", () => ({
+	getModels: mockGetModels,
+	getModelsFromCache: mockGetModelsFromCache,
+}))
 
 describe("LmStudioHandler", () => {
 	let handler: LmStudioHandler
@@ -77,6 +90,9 @@ describe("LmStudioHandler", () => {
 		}
 		handler = new LmStudioHandler(mockOptions)
 		mockCreate.mockClear()
+		mockGetModels.mockReset()
+		mockGetModelsFromCache.mockReset()
+		mockGetModelsFromCache.mockReturnValue(undefined)
 	})
 
 	describe("constructor", () => {
@@ -104,11 +120,7 @@ describe("LmStudioHandler", () => {
 		]
 
 		it("should handle streaming responses", async () => {
-			const stream = handler.createMessage(systemPrompt, messages)
-			const chunks: any[] = []
-			for await (const chunk of stream) {
-				chunks.push(chunk)
-			}
+			const chunks = await collectStream(handler.createMessage(systemPrompt, messages))
 
 			expect(chunks.length).toBeGreaterThan(0)
 			const textChunks = chunks.filter((chunk) => chunk.type === "text")
@@ -116,18 +128,169 @@ describe("LmStudioHandler", () => {
 			expect(textChunks[0].text).toBe("Test response")
 		})
 
+		it("should forward an abort signal to the client request", async () => {
+			const controller = new AbortController()
+
+			let releaseStream!: () => void
+			const streamGate = new Promise<void>((resolve) => {
+				releaseStream = resolve
+			})
+			mockCreate.mockImplementationOnce(async () => {
+				await streamGate
+				return asyncStreamFrom([{ choices: [{ delta: { content: "Test response" }, index: 0 }], usage: null }])
+			})
+
+			const stream = handler.createMessage(systemPrompt, messages, {
+				taskId: "test-task",
+				abortSignal: controller.signal,
+			})
+			const collected = collectStream(stream).catch((error: unknown) => error)
+
+			// The stream is still open, so the abort can only reach the request signal through
+			// the bridge: the provider's finally block has not run yet. Wait for the create()
+			// call instead of a fixed sleep, so a slow CI runner cannot race the assertion.
+			await vi.waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1))
+			const options = mockCreate.mock.calls[0][1] as { signal?: AbortSignal }
+			expect(mockCreate).toHaveBeenCalledWith(
+				expect.objectContaining({ stream: true }),
+				expect.objectContaining({ signal: expect.any(AbortSignal) }),
+			)
+			expect(options.signal?.aborted).toBe(false)
+
+			controller.abort()
+			expect(options.signal?.aborted).toBe(true)
+
+			releaseStream()
+			await collected
+		})
+
+		it("streams reasoning chunks from delta.reasoning_content", async () => {
+			// Regression: Qwen3 / DeepSeek-R1 style models served by LM Studio emit
+			// thinking via reasoning_content, not <think> tags inside content.
+			mockCreate.mockImplementationOnce(async () =>
+				asyncStreamFrom([
+					{ choices: [{ delta: { reasoning_content: "thinking..." }, index: 0 }] },
+					{ choices: [{ delta: { content: "answer" }, index: 0 }] },
+					{
+						choices: [{ delta: {}, index: 0 }],
+						usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+					},
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, messages))
+
+			expect(chunks).toContainEqual({ type: "reasoning", text: "thinking..." })
+			expect(chunks).toContainEqual({ type: "text", text: "answer" })
+		})
+
+		it("falls back to delta.reasoning when reasoning_content is absent", async () => {
+			mockCreate.mockImplementationOnce(async () =>
+				asyncStreamFrom([
+					{ choices: [{ delta: { reasoning: "router-style thought" }, index: 0 }] },
+					{
+						choices: [{ delta: {}, index: 0 }],
+						usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+					},
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, messages))
+
+			expect(chunks).toContainEqual({ type: "reasoning", text: "router-style thought" })
+		})
+
+		it("prefers delta.reasoning_content over delta.reasoning when both are present", async () => {
+			// When both reasoning_content and reasoning are set, only reasoning_content
+			// should be emitted as a reasoning chunk (not both).
+			mockCreate.mockImplementationOnce(async () =>
+				asyncStreamFrom([
+					{
+						choices: [
+							{
+								delta: {
+									reasoning_content: "primary thought",
+									reasoning: "fallback thought",
+								},
+								index: 0,
+							},
+						],
+					},
+					{
+						choices: [{ delta: {}, index: 0 }],
+						usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+					},
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, messages))
+
+			const reasoningChunks = chunks.filter((chunk) => chunk.type === "reasoning")
+
+			expect(reasoningChunks).toEqual([{ type: "reasoning", text: "primary thought" }])
+		})
+
+		it("still parses <think> tags embedded in content", async () => {
+			mockCreate.mockImplementationOnce(async () =>
+				asyncStreamFrom([
+					{ choices: [{ delta: { content: "<think>tagged thought</think>visible" }, index: 0 }] },
+					{
+						choices: [{ delta: {}, index: 0 }],
+						usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+					},
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, messages))
+
+			expect(chunks).toContainEqual({ type: "reasoning", text: "tagged thought" })
+			expect(chunks).toContainEqual({ type: "text", text: "visible" })
+		})
+
 		it("should handle API errors", async () => {
 			mockCreate.mockRejectedValueOnce(new Error("API Error"))
 
 			const stream = handler.createMessage(systemPrompt, messages)
 
-			await expect(async () => {
-				for await (const _chunk of stream) {
-					// Should not reach here
-				}
-			}).rejects.toThrow(
+			await expect(collectStream(stream)).rejects.toThrow(
 				"Please check the LM Studio developer logs to debug what went wrong. You may need to load the model with a larger context length to work with Zoo Code's prompts.",
 			)
+		})
+
+		it("should not issue the request when the caller aborts while input token counting is pending", async () => {
+			const controller = new AbortController()
+			let releaseCount!: () => void
+			const countGate = new Promise<void>((resolve) => {
+				releaseCount = resolve
+			})
+			const countSpy = vi.spyOn(handler, "countTokens").mockImplementation(async () => {
+				await countGate
+				return 10
+			})
+
+			const stream = handler.createMessage(systemPrompt, messages, {
+				taskId: "test-task-id",
+				abortSignal: controller.signal,
+			})
+			const pending = collectStream(stream).catch((error: unknown) => error)
+
+			// Let the generator reach the token count, then abort while it is pending.
+			await vitest.waitFor(() => expect(countSpy).toHaveBeenCalled())
+			controller.abort()
+
+			try {
+				// The count gate is still closed, so cancellation itself has to settle the
+				// pending count. Releasing the gate first would let counting finish normally
+				// and the later pre-request abort check would make this pass anyway.
+				const raced = await withSettleGuard(pending, 300)
+				expect(raced).toBeInstanceOf(Error)
+				expect((raced as Error).name).toBe("AbortError")
+				expect((raced as Error).message).toBe("The LM Studio request was aborted")
+			} finally {
+				releaseCount()
+			}
+
+			expect(mockCreate).not.toHaveBeenCalled()
 		})
 	})
 
@@ -135,12 +298,15 @@ describe("LmStudioHandler", () => {
 		it("should complete prompt successfully", async () => {
 			const result = await handler.completePrompt("Test prompt")
 			expect(result).toBe("Test response")
-			expect(mockCreate).toHaveBeenCalledWith({
-				model: mockOptions.lmStudioModelId,
-				messages: [{ role: "user", content: "Test prompt" }],
-				temperature: 0,
-				stream: false,
-			})
+			expect(mockCreate).toHaveBeenCalledWith(
+				{
+					model: mockOptions.lmStudioModelId,
+					messages: [{ role: "user", content: "Test prompt" }],
+					temperature: 0,
+					stream: false,
+				},
+				undefined, // no abort signal or timeout: no request options reach the SDK
+			)
 		})
 
 		it("should handle API errors", async () => {
@@ -164,8 +330,35 @@ describe("LmStudioHandler", () => {
 			const modelInfo = handler.getModel()
 			expect(modelInfo.id).toBe(mockOptions.lmStudioModelId)
 			expect(modelInfo.info).toBeDefined()
-			expect(modelInfo.info.maxTokens).toBe(-1)
+			expect(modelInfo.info.maxTokens).toBeUndefined()
 			expect(modelInfo.info.contextWindow).toBe(128_000)
+		})
+	})
+
+	describe("ensureModelFetched", () => {
+		it("returns default info before the pre-warm and cached info after", async () => {
+			// The pre-warm populates the shared cache that getModel() reads, so the
+			// cache starts empty and is filled by the mocked getModels() call.
+			let cacheContents: Record<string, { maxTokens: number; contextWindow: number }> | undefined
+			mockGetModelsFromCache.mockImplementation(() => cacheContents)
+			mockGetModels.mockImplementation(async () => {
+				cacheContents = { "local-model": { maxTokens: 4096, contextWindow: 32_768 } }
+				return cacheContents
+			})
+
+			expect(handler.getModel().info.contextWindow).toBe(128_000)
+
+			await handler.ensureModelFetched()
+
+			expect(mockGetModels).toHaveBeenCalledWith(
+				{
+					provider: providerIdentifiers.lmstudio,
+					baseUrl: "http://localhost:1234",
+				},
+				handler,
+			)
+			expect(handler.getModel().info.contextWindow).toBe(32_768)
+			expect(handler.getModel().info.maxTokens).toBe(4096)
 		})
 	})
 })

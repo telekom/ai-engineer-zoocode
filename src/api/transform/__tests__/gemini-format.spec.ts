@@ -2,7 +2,8 @@
 
 import { Anthropic } from "@anthropic-ai/sdk"
 
-import { convertAnthropicMessageToGemini } from "../gemini-format"
+import { signedAssistantMessage } from "../../../test-utils/thought-signature"
+import { GEMINI_THOUGHT_SIGNATURE_BYPASS, convertAnthropicMessageToGemini } from "../gemini-format"
 
 describe("convertAnthropicMessageToGemini", () => {
 	it("should convert a simple text message", () => {
@@ -166,6 +167,22 @@ describe("convertAnthropicMessageToGemini", () => {
 		expect(functionCallParts[1].thoughtSignature).toBeUndefined()
 	})
 
+	it("should send the bypass instead of a signature that another backend minted", () => {
+		const result = convertAnthropicMessageToGemini(
+			signedAssistantMessage(["call-1"], {
+				signature: "sig-123",
+				origin: "litellm|http://localhost:4000|gemini-3-pro",
+			}),
+		)
+
+		expect(result[0]?.parts).toEqual([
+			expect.objectContaining({
+				functionCall: expect.anything(),
+				thoughtSignature: GEMINI_THOUGHT_SIGNATURE_BYPASS,
+			}),
+		])
+	})
+
 	it("should convert a message with tool result as string", () => {
 		const toolIdToName = new Map<string, string>()
 		toolIdToName.set("calculator-123", "calculator")
@@ -203,22 +220,64 @@ describe("convertAnthropicMessageToGemini", () => {
 		])
 	})
 
-	it("should handle empty tool result content", () => {
+	it("should preserve an empty tool result as a user function response", () => {
+		const toolIdToName = new Map([["calculator-123", "calculator"]])
 		const anthropicMessage: Anthropic.Messages.MessageParam = {
 			role: "user",
 			content: [
 				{
 					type: "tool_result",
 					tool_use_id: "calculator-123",
-					content: null as any, // Empty content
+					content: "",
 				},
 			],
 		}
 
-		const result = convertAnthropicMessageToGemini(anthropicMessage)
+		const result = convertAnthropicMessageToGemini(anthropicMessage, { toolIdToName })
 
-		// Should skip the empty tool result
-		expect(result).toEqual([])
+		expect(result).toEqual([
+			{
+				role: "user",
+				parts: [
+					{
+						functionResponse: {
+							name: "calculator",
+							response: { name: "calculator", content: "(empty)" },
+						},
+					},
+				],
+			},
+		])
+	})
+
+	it("should preserve an empty tool result array as a user function response", () => {
+		const toolIdToName = new Map([["calculator-123", "calculator"]])
+		const anthropicMessage: Anthropic.Messages.MessageParam = {
+			role: "user",
+			content: [
+				{
+					type: "tool_result",
+					tool_use_id: "calculator-123",
+					content: [],
+				},
+			],
+		}
+
+		const result = convertAnthropicMessageToGemini(anthropicMessage, { toolIdToName })
+
+		expect(result).toEqual([
+			{
+				role: "user",
+				parts: [
+					{
+						functionResponse: {
+							name: "calculator",
+							response: { name: "calculator", content: "(empty)" },
+						},
+					},
+				],
+			},
+		])
 	})
 
 	it("should convert a message with tool result as array with text only", () => {

@@ -3,6 +3,7 @@ import { parseUnifiedDiff, type DiffLine } from "@src/utils/parseUnifiedDiff"
 import { normalizeLanguage } from "@src/utils/highlighter"
 import { getLanguageFromPath } from "@src/utils/getLanguageFromPath"
 import { highlightHunks } from "@src/utils/highlightDiff"
+import { useAppTranslation } from "@src/i18n/TranslationContext"
 
 interface DiffViewProps {
 	source: string
@@ -23,6 +24,7 @@ interface Hunk {
  * matching VSCode's diff editor style
  */
 const DiffView = memo(({ source, filePath }: DiffViewProps) => {
+	const { t } = useAppTranslation()
 	// Determine language from file path
 	const normalizedLang = useMemo(() => normalizeLanguage(getLanguageFromPath(filePath || "") || "txt"), [filePath])
 
@@ -186,7 +188,7 @@ const DiffView = memo(({ source, filePath }: DiffViewProps) => {
 											{/* +/- column (empty for gap) */}
 											<td className="w-[16px] text-center select-none bg-[var(--vscode-editor-background)]" />
 											<td className="pr-3 whitespace-pre-wrap break-words w-full italic bg-[var(--vscode-editor-background)]">
-												{`${line.hiddenCount ?? 0} hidden lines`}
+												{t("chat:diffView.hiddenLines", { count: line.hiddenCount ?? 0 })}
 											</td>
 										</tr>
 									)
@@ -198,7 +200,7 @@ const DiffView = memo(({ source, filePath }: DiffViewProps) => {
 										? "bg-[var(--vscode-diffEditor-insertedTextBackground)]"
 										: line.type === "deletion"
 											? "bg-[var(--vscode-diffEditor-removedTextBackground)]"
-											: "bg-[var(--vscode-editorGroup-border)]"
+											: "bg-[var(--vscode-diffEditor-unchangedCodeBackground,var(--vscode-editor-background))]"
 
 								const contentBgClass =
 									line.type === "addition"
@@ -210,7 +212,7 @@ const DiffView = memo(({ source, filePath }: DiffViewProps) => {
 								const sign = line.type === "addition" ? "+" : line.type === "deletion" ? "-" : ""
 
 								return (
-									<tr key={globalIndex}>
+									<tr key={globalIndex} data-line-type={line.type}>
 										{/* Old line number */}
 										<td
 											className={`w-[45px] text-right pr-1 pl-1 select-none align-top whitespace-nowrap ${gutterBgClass}`}>

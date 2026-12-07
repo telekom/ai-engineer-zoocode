@@ -1,10 +1,16 @@
 // pnpm --filter @roo-code/vscode-webview test src/components/chat/__tests__/ChatView.spec.tsx
 
 import React from "react"
-import { render, waitFor, act, fireEvent } from "@/utils/test-utils"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import {
+	makeExtensionState,
+	mockVscodePostMessage,
+	renderWithExtensionState,
+	waitFor,
+	screen,
+	act,
+	fireEvent,
+} from "@/utils/test-utils"
 
-import { ExtensionStateContextProvider } from "@src/context/ExtensionStateContext"
 import { vscode } from "@src/utils/vscode"
 import type { SuggestionItem } from "@roo-code/types"
 
@@ -16,6 +22,7 @@ const mockVirtuosoState = vi.hoisted(() => ({
 		defaultItemHeight?: number
 		increaseViewportBy?: number | { top?: number; bottom?: number }
 	} | null,
+	lastData: [] as ClineMessage[],
 }))
 
 // Define minimal types needed for testing
@@ -26,16 +33,6 @@ interface ClineMessage {
 	ts: number
 	text?: string
 	partial?: boolean
-}
-
-interface ExtensionState {
-	version: string
-	clineMessages: ClineMessage[]
-	taskHistory: any[]
-	shouldShowAnnouncement: boolean
-	allowedCommands: string[]
-	alwaysAllowExecute: boolean
-	[key: string]: any
 }
 
 // Mock vscode API
@@ -53,24 +50,30 @@ vi.mock("use-sound", () => ({
 	}),
 }))
 
+let nextRowInstance = 0
+
 // Mock components that use ESM dependencies
 vi.mock("../ChatRow", () => ({
 	default: function MockChatRow({
 		message,
 		onSuggestionClick,
+		isFollowUpAnswered,
 	}: {
 		message: ClineMessage
 		onSuggestionClick?: (suggestion: SuggestionItem, event?: React.MouseEvent) => void
+		isFollowUpAnswered?: boolean
 	}) {
+		const [instance] = React.useState(() => ++nextRowInstance)
 		if (message.type === "ask" && message.ask === "followup" && message.text) {
 			try {
 				const followUp = JSON.parse(message.text) as { suggest?: SuggestionItem[] }
 				return (
-					<div data-testid="chat-row">
+					<div data-testid="chat-row" data-answered={isFollowUpAnswered === true ? "true" : "false"}>
 						{followUp.suggest?.map((suggestion) => (
 							<button
 								key={suggestion.answer}
 								type="button"
+								data-testid="followup-suggestion"
 								onClick={(event) => onSuggestionClick?.(suggestion, event)}>
 								{suggestion.answer}
 							</button>
@@ -82,7 +85,30 @@ vi.mock("../ChatRow", () => ({
 			}
 		}
 
-		return <div data-testid="chat-row">{JSON.stringify(message)}</div>
+		return (
+			<div data-testid="chat-row" data-instance={instance}>
+				{JSON.stringify(message)}
+			</div>
+		)
+	},
+}))
+
+const mockTaskHeaderState = vi.hoisted(() => ({
+	renders: [] as Array<{ taskId?: string; aggregatedCost?: number }>,
+}))
+
+vi.mock("../TaskHeader", () => ({
+	default: function MockTaskHeader({ task, aggregatedCost }: { task: ClineMessage; aggregatedCost?: number }) {
+		mockTaskHeaderState.renders.push({ taskId: task.text, aggregatedCost })
+
+		return (
+			<div
+				data-aggregated-cost={aggregatedCost ?? ""}
+				data-task-id={task.text}
+				data-task-ts={task.ts}
+				data-testid="task-header"
+			/>
+		)
 	},
 }))
 
@@ -111,6 +137,7 @@ vi.mock("react-virtuoso", () => ({
 			defaultItemHeight,
 			increaseViewportBy,
 		}
+		mockVirtuosoState.lastData = data
 
 		return (
 			<div data-testid="virtuoso-item-list">
@@ -195,8 +222,8 @@ vi.mock("../common/TelemetryBanner", () => ({
 }))
 
 // Mock i18n
-vi.mock("react-i18next", () => ({
-	useTranslation: () => ({
+vi.mock("@src/i18n/TranslationContext", () => ({
+	useAppTranslation: () => ({
 		t: (key: string, options?: any) => {
 			if (key === "chat:versionIndicator.ariaLabel" && options?.version) {
 				return `Version ${options.version}`
@@ -204,10 +231,9 @@ vi.mock("react-i18next", () => ({
 			return key
 		},
 	}),
-	initReactI18next: {
-		type: "3rdParty",
-		init: () => {},
-	},
+}))
+
+vi.mock("react-i18next", () => ({
 	Trans: ({ i18nKey, children }: { i18nKey: string; children?: React.ReactNode }) => {
 		return <>{children || i18nKey}</>
 	},
@@ -287,6 +313,22 @@ vi.mock("@vscode/webview-ui-toolkit/react", () => ({
 			</button>
 		)
 	},
+	VSCodeCheckbox: function MockVSCodeCheckbox({
+		children,
+		checked,
+		onChange,
+	}: {
+		children: React.ReactNode
+		checked?: boolean
+		onChange?: (event: React.ChangeEvent<HTMLInputElement>) => void
+	}) {
+		return (
+			<label>
+				<input type="checkbox" checked={checked} onChange={onChange} />
+				{children}
+			</label>
+		)
+	},
 	VSCodeTextField: function MockVSCodeTextField({
 		value,
 		onInput,
@@ -308,27 +350,67 @@ vi.mock("@vscode/webview-ui-toolkit/react", () => ({
 	VSCodeLink: function MockVSCodeLink({ children, href }: { children: React.ReactNode; href?: string }) {
 		return <a href={href}>{children}</a>
 	},
+	VSCodeProgressRing: function MockVSCodeProgressRing() {
+		return <div data-testid="vscode-progress-ring" />
+	},
 }))
 
 // Mock window.postMessage to trigger state hydration
-const mockPostMessage = (state: Partial<ExtensionState>) => {
+const vscodePostMessageMock = mockVscodePostMessage(vi.mocked(vscode.postMessage))
+
+const mockPostMessage = (state: Record<string, unknown>) => {
 	window.postMessage(
 		{
 			type: "state",
-			state: {
-				version: "1.0.0",
-				clineMessages: [],
-				taskHistory: [],
-				shouldShowAnnouncement: false,
-				allowedCommands: [],
-				alwaysAllowExecute: false,
-				cloudIsAuthenticated: false,
-				telemetrySetting: "enabled",
-				...state,
-			},
+			state: makeExtensionState(state),
 		},
 		"*",
 	)
+}
+
+const dispatchExtensionMessage = async (data: Record<string, unknown>) => {
+	await act(async () => {
+		window.dispatchEvent(new MessageEvent("message", { data }))
+	})
+}
+
+const dispatchTaskState = async (id: string, taskTs: number, childIds: string[] = []) => {
+	await dispatchExtensionMessage({
+		type: "state",
+		state: makeExtensionState({
+			clineMessages: [
+				{
+					type: "say",
+					say: "task",
+					ts: taskTs,
+					text: id,
+				},
+			],
+			currentTaskId: id,
+			currentTaskItem: {
+				id,
+				number: 1,
+				ts: taskTs,
+				task: id,
+				tokensIn: 0,
+				tokensOut: 0,
+				totalCost: 0,
+				childIds,
+			},
+		}),
+	})
+}
+
+const dispatchAggregatedCosts = async (taskId: string, totalCost: number) => {
+	await dispatchExtensionMessage({
+		type: "taskWithAggregatedCosts",
+		text: taskId,
+		aggregatedCosts: {
+			totalCost,
+			ownCost: 1,
+			childrenCost: totalCost - 1,
+		},
+	})
 }
 
 const defaultProps: ChatViewProps = {
@@ -337,17 +419,156 @@ const defaultProps: ChatViewProps = {
 	hideAnnouncement: () => {},
 }
 
-const queryClient = new QueryClient()
-
 const renderChatView = (props: Partial<ChatViewProps> = {}) => {
-	return render(
-		<ExtensionStateContextProvider>
-			<QueryClientProvider client={queryClient}>
-				<ChatView {...defaultProps} {...props} />
-			</QueryClientProvider>
-		</ExtensionStateContextProvider>,
-	)
+	return renderWithExtensionState(<ChatView {...defaultProps} {...props} />)
 }
+
+describe("ChatView - Tool Batching Tests", () => {
+	beforeEach(() => vi.clearAllMocks())
+
+	it("batches readFile asks separated by an API request row", async () => {
+		renderChatView()
+
+		mockPostMessage({
+			clineMessages: [
+				{
+					type: "say",
+					say: "task",
+					ts: 1,
+					text: "Initial task",
+				},
+				{
+					type: "ask",
+					ask: "tool",
+					ts: 2,
+					text: JSON.stringify({ tool: "readFile", path: "a.ts" }),
+				},
+				{
+					type: "say",
+					say: "api_req_started",
+					ts: 3,
+					text: JSON.stringify({ apiProtocol: "anthropic" }),
+				},
+				{
+					type: "ask",
+					ask: "tool",
+					ts: 4,
+					text: JSON.stringify({ tool: "readFile", path: "b.ts" }),
+				},
+			],
+		})
+
+		await waitFor(() => {
+			const toolRows = mockVirtuosoState.lastData.filter(
+				(message) => message.type === "ask" && message.ask === "tool",
+			)
+			const [toolRow] = toolRows
+
+			expect(toolRows).toHaveLength(1)
+			expect(toolRow?.text).toContain('"batchFiles"')
+			expect(toolRow?.text).toContain('"path":"a.ts"')
+			expect(toolRow?.text).toContain('"path":"b.ts"')
+		})
+	})
+
+	it("shows a repeated assistant preamble once while batching readFile asks", async () => {
+		renderChatView()
+		const preamble = "I'll read the files now."
+
+		mockPostMessage({
+			clineMessages: [
+				{ type: "say", say: "task", ts: 1, text: "Read the relevant files." },
+				{ type: "say", say: "text", ts: 2, text: preamble },
+				{
+					type: "ask",
+					ask: "tool",
+					ts: 3,
+					text: JSON.stringify({ tool: "readFile", path: "a.ts" }),
+				},
+				{ type: "say", say: "text", ts: 4, text: preamble },
+				{
+					type: "ask",
+					ask: "tool",
+					ts: 5,
+					text: JSON.stringify({ tool: "readFile", path: "b.ts" }),
+				},
+			],
+		})
+
+		await waitFor(() => {
+			const textRows = mockVirtuosoState.lastData.filter(
+				(message) => message.type === "say" && message.say === "text" && message.text === preamble,
+			)
+			const toolRows = mockVirtuosoState.lastData.filter(
+				(message) => message.type === "ask" && message.ask === "tool",
+			)
+
+			expect(textRows).toHaveLength(1)
+			expect(toolRows).toHaveLength(1)
+			const toolPayload = JSON.parse(toolRows[0]?.text ?? "{}") as { batchFiles?: Array<{ path?: string }> }
+			expect(toolPayload.batchFiles?.map(({ path }) => path)).toEqual(["a.ts", "b.ts"])
+		})
+	})
+})
+
+describe("ChatView - Aggregated Costs Lifecycle", () => {
+	beforeEach(() => {
+		vi.clearAllMocks()
+		mockTaskHeaderState.renders.length = 0
+	})
+
+	it("clears cached aggregated costs when switching tasks", async () => {
+		const { getByTestId } = renderChatView()
+
+		await dispatchTaskState("task-a", 1_000, ["child-a"])
+		await dispatchAggregatedCosts("task-a", 9)
+
+		await waitFor(() => {
+			expect(getByTestId("task-header")).toHaveAttribute("data-aggregated-cost", "9")
+		})
+
+		// Use the same message timestamp to prove task identity, rather than task.ts,
+		// drives the reset.
+		await dispatchTaskState("task-b", 1_000)
+		await waitFor(() => {
+			expect(getByTestId("task-header")).toHaveAttribute("data-task-id", "task-b")
+			expect(getByTestId("task-header")).toHaveAttribute("data-aggregated-cost", "")
+		})
+
+		await dispatchTaskState("task-a", 1_000, ["child-a"])
+		await waitFor(() => {
+			expect(getByTestId("task-header")).toHaveAttribute("data-task-id", "task-a")
+			expect(getByTestId("task-header")).toHaveAttribute("data-aggregated-cost", "")
+		})
+	})
+
+	it("rejects a delayed aggregated-cost response from the previous task", async () => {
+		const { getByTestId } = renderChatView()
+
+		await dispatchTaskState("task-a", 1_001, ["child-a"])
+		await dispatchTaskState("task-b", 2_001)
+		await dispatchAggregatedCosts("task-a", 13)
+
+		await waitFor(() => {
+			expect(getByTestId("task-header")).toHaveAttribute("data-task-id", "task-b")
+			expect(getByTestId("task-header")).toHaveAttribute("data-aggregated-cost", "")
+		})
+
+		mockTaskHeaderState.renders.length = 0
+		await dispatchTaskState("task-a", 1_001, ["child-a"])
+
+		await waitFor(() => {
+			expect(getByTestId("task-header")).toHaveAttribute("data-task-id", "task-a")
+			expect(getByTestId("task-header")).toHaveAttribute("data-aggregated-cost", "")
+		})
+
+		expect(
+			mockTaskHeaderState.renders.some(
+				({ taskId, aggregatedCost }) => taskId === "task-a" && aggregatedCost === 13,
+			),
+		).toBe(false)
+	})
+})
 
 describe("ChatView - Sound Playing Tests", () => {
 	beforeEach(() => vi.clearAllMocks())
@@ -507,6 +728,22 @@ describe("ChatView - Virtualization Configuration", () => {
 		mockVirtuosoState.lastConfig = null
 	})
 
+	it("preserves the row instance when a partial message completes", async () => {
+		renderChatView()
+		const task: ClineMessage = { type: "say", say: "task", ts: 1, text: "Task" }
+		const partial: ClineMessage = { type: "say", say: "text", ts: 2, text: "Streaming", partial: true }
+		mockPostMessage({ clineMessages: [task, partial] })
+		const row = await screen.findByTestId("chat-row")
+		const instance = row.getAttribute("data-instance")
+		expect(instance).not.toBeNull()
+		await dispatchExtensionMessage({
+			type: "messageUpdated",
+			clineMessage: { ...partial, text: "Completed", partial: false },
+		})
+		await waitFor(() => expect(screen.getByTestId("chat-row")).toHaveTextContent("Completed"))
+		expect(screen.getByTestId("chat-row").getAttribute("data-instance")).toBe(instance)
+	})
+
 	it("keeps the off-screen render buffer tight for chat rows", async () => {
 		renderChatView()
 
@@ -537,11 +774,90 @@ describe("ChatView - Virtualization Configuration", () => {
 		expect(mockVirtuosoState.lastConfig?.defaultItemHeight).toBe(180)
 		expect(mockVirtuosoState.lastConfig?.increaseViewportBy).toEqual({ top: 600, bottom: 800 })
 		expect(mockVirtuosoState.lastConfig?.computeItemKey?.(1, { type: "say", ts: rowTs })).toBe(`${rowTs}-1`)
+		expect(mockVirtuosoState.lastConfig?.computeItemKey?.(1, { type: "say", ts: rowTs, partial: true })).toBe(
+			`${rowTs}-1`,
+		)
 	})
 })
 
 describe("ChatView - Focus Grabbing Tests", () => {
-	beforeEach(() => vi.clearAllMocks())
+	beforeEach(() => {
+		vi.clearAllMocks()
+		vi.spyOn(document, "hasFocus").mockReturnValue(false)
+	})
+
+	afterEach(() => vi.mocked(document.hasFocus).mockRestore())
+
+	it("does not focus input when mounted or shown while this document is unfocused", async () => {
+		vi.useFakeTimers()
+		try {
+			const { rerender } = renderChatView()
+			await act(async () => vi.advanceTimersByTime(100))
+			expect(mockFocus).not.toHaveBeenCalled()
+			rerender(<ChatView {...defaultProps} isHidden={true} />)
+			rerender(<ChatView {...defaultProps} isHidden={false} />)
+			await act(async () => vi.advanceTimersByTime(100))
+			expect(mockFocus).not.toHaveBeenCalled()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("does not focus input on passive visibility notifications but preserves explicit focus requests", async () => {
+		renderChatView()
+		mockFocus.mockClear()
+		await dispatchExtensionMessage({ type: "action", action: "didBecomeVisible" })
+		expect(mockFocus).not.toHaveBeenCalled()
+		await dispatchExtensionMessage({ type: "action", action: "focusInput" })
+		expect(mockFocus).toHaveBeenCalledTimes(1)
+	})
+
+	it("autofocuses input when the user opens a focused chat", async () => {
+		vi.mocked(document.hasFocus).mockReturnValue(true)
+		vi.useFakeTimers()
+		try {
+			renderChatView()
+			await act(async () => vi.advanceTimersByTime(100))
+			expect(mockFocus).toHaveBeenCalledTimes(1)
+			mockFocus.mockClear()
+			await dispatchExtensionMessage({ type: "action", action: "didBecomeVisible" })
+			expect(mockFocus).toHaveBeenCalledTimes(1)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("does not run delayed autofocus after focus moves back to the editor", async () => {
+		vi.mocked(document.hasFocus).mockReturnValue(true)
+		vi.useFakeTimers()
+		try {
+			renderChatView()
+			vi.mocked(document.hasFocus).mockReturnValue(false)
+			await act(async () => vi.advanceTimersByTime(100))
+			expect(mockFocus).not.toHaveBeenCalled()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it.each([false, true])("only refocuses re-enabled input when this document has focus=%s", async (hasFocus) => {
+		vi.mocked(document.hasFocus).mockReturnValue(hasFocus)
+		vi.useFakeTimers()
+		try {
+			const { getByRole } = renderChatView()
+			await dispatchTaskState("background task", 1)
+			await dispatchExtensionMessage({ type: "invoke", invoke: "newChat" })
+			expect(getByRole("textbox")).toHaveAttribute("data-sending-disabled", "true")
+			await act(async () => vi.advanceTimersByTime(100))
+			mockFocus.mockClear()
+			await dispatchExtensionMessage({ type: "state", state: makeExtensionState({ clineMessages: [] }) })
+			expect(getByRole("textbox")).toHaveAttribute("data-sending-disabled", "false")
+			await act(async () => vi.advanceTimersByTime(100))
+			expect(mockFocus).toHaveBeenCalledTimes(hasFocus ? 1 : 0)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
 
 	it("does not grab focus when follow-up question presented", async () => {
 		const { getByTestId } = renderChatView()
@@ -561,11 +877,6 @@ describe("ChatView - Focus Grabbing Tests", () => {
 		// Wait for the component to fully render and settle before clearing mocks
 		await waitFor(() => {
 			expect(getByTestId("chat-textarea")).toBeInTheDocument()
-		})
-
-		// Wait for the debounced focus effect to fire (50ms debounce + buffer for CI variability)
-		await act(async () => {
-			await new Promise((resolve) => setTimeout(resolve, 100))
 		})
 
 		// Clear any initial calls after state has settled
@@ -808,7 +1119,7 @@ describe("ChatView - Message Queueing Tests", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 		// Reset the mock to clear any initial calls
-		vi.mocked(vscode.postMessage).mockClear()
+		vscodePostMessageMock.cleanup()
 	})
 
 	it("shows sending is disabled when task is active", async () => {
@@ -884,7 +1195,7 @@ describe("ChatView - Message Queueing Tests", () => {
 		})
 
 		// Clear any initial calls
-		vi.mocked(vscode.postMessage).mockClear()
+		vscodePostMessageMock.cleanup()
 
 		// Add api_req_started without cost (spinner state - API request in progress)
 		mockPostMessage({
@@ -910,7 +1221,7 @@ describe("ChatView - Message Queueing Tests", () => {
 		})
 
 		// Clear message calls before simulating user input
-		vi.mocked(vscode.postMessage).mockClear()
+		vscodePostMessageMock.cleanup()
 
 		// Simulate user typing and sending a message during the spinner
 		const chatTextArea = getByTestId("chat-textarea")
@@ -931,6 +1242,7 @@ describe("ChatView - Message Queueing Tests", () => {
 				type: "queueMessage",
 				text: "follow-up question during spinner",
 				images: [],
+				segments: [{ text: "follow-up question during spinner", source: "user" }],
 			})
 		})
 
@@ -981,7 +1293,7 @@ describe("ChatView - Message Queueing Tests", () => {
 		})
 
 		// Clear message calls before simulating user input
-		vi.mocked(vscode.postMessage).mockClear()
+		vscodePostMessageMock.cleanup()
 
 		// Simulate user sending a message when API is done
 		const chatTextArea = getByTestId("chat-textarea")
@@ -1002,6 +1314,7 @@ describe("ChatView - Message Queueing Tests", () => {
 				askResponse: "messageResponse",
 				text: "follow-up after completion",
 				images: [],
+				segments: [{ text: "follow-up after completion", source: "user" }],
 			})
 		})
 
@@ -1044,7 +1357,7 @@ describe("ChatView - Message Queueing Tests", () => {
 		})
 
 		// Clear message calls before simulating user input
-		vi.mocked(vscode.postMessage).mockClear()
+		vscodePostMessageMock.cleanup()
 
 		// Simulate user sending a new message while queue has items
 		const chatTextArea = getByTestId("chat-textarea")
@@ -1061,6 +1374,7 @@ describe("ChatView - Message Queueing Tests", () => {
 				type: "queueMessage",
 				text: "message during queue drain",
 				images: [],
+				segments: [{ text: "message during queue drain", source: "user" }],
 			})
 		})
 
@@ -1107,7 +1421,7 @@ describe("ChatView - Message Queueing Tests", () => {
 		})
 
 		// Clear message calls before simulating user input
-		vi.mocked(vscode.postMessage).mockClear()
+		vscodePostMessageMock.cleanup()
 
 		// Simulate user typing and sending a message during command execution
 		const chatTextArea = getByTestId("chat-textarea")
@@ -1124,6 +1438,7 @@ describe("ChatView - Message Queueing Tests", () => {
 				type: "queueMessage",
 				text: "message during command execution",
 				images: [],
+				segments: [{ text: "message during command execution", source: "user" }],
 			})
 		})
 
@@ -1202,7 +1517,7 @@ describe("ChatView - Message Queueing Tests", () => {
 describe("ChatView - Follow-up Suggestions", () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
-		vi.mocked(vscode.postMessage).mockClear()
+		vscodePostMessageMock.cleanup()
 	})
 
 	it("switches to a known mode from a malformed object mode suggestion", async () => {
@@ -1232,7 +1547,7 @@ describe("ChatView - Follow-up Suggestions", () => {
 		})
 
 		const suggestion = await waitFor(() => getByRole("button", { name: "Use code mode" }))
-		vi.mocked(vscode.postMessage).mockClear()
+		vscodePostMessageMock.cleanup()
 
 		fireEvent.click(suggestion)
 
@@ -1244,6 +1559,52 @@ describe("ChatView - Follow-up Suggestions", () => {
 			askResponse: "messageResponse",
 			text: "Use code mode",
 			images: [],
+			segments: [{ text: "Use code mode", source: "generated" }],
+		})
+	})
+
+	it("keeps a shift-clicked suggestion generated and the typed draft user text", async () => {
+		const { getByRole, getByTestId } = renderChatView()
+
+		mockPostMessage({
+			mode: "ask",
+			customModes: [],
+			clineMessages: [
+				{ type: "say", say: "task", ts: Date.now() - 1000, text: "Initial task" },
+				{
+					type: "ask",
+					ask: "followup",
+					ts: Date.now(),
+					text: JSON.stringify({ question: "Next?", suggest: [{ answer: "Use @/secret" }] }),
+					partial: false,
+				},
+			],
+		})
+
+		const suggestion = await waitFor(() => getByRole("button", { name: "Use @/secret" }))
+		const input = getByTestId("chat-textarea").querySelector("input")! as HTMLInputElement
+		await act(async () => {
+			fireEvent.change(input, { target: { value: "mine" } })
+		})
+		vscodePostMessageMock.cleanup()
+
+		await act(async () => {
+			fireEvent.click(suggestion, { shiftKey: true })
+		})
+		await act(async () => {
+			fireEvent.keyDown(input, { key: "Enter", code: "Enter" })
+		})
+
+		await waitFor(() => {
+			expect(vscode.postMessage).toHaveBeenCalledWith(
+				expect.objectContaining({
+					type: "askResponse",
+					segments: [
+						{ text: "mine", source: "user" },
+						{ text: " \nUse @/secret", source: "generated" },
+					],
+				}),
+			)
 		})
 	})
 
@@ -1274,7 +1635,7 @@ describe("ChatView - Follow-up Suggestions", () => {
 		})
 
 		const suggestion = await waitFor(() => getByRole("button", { name: "Use invalid mode" }))
-		vi.mocked(vscode.postMessage).mockClear()
+		vscodePostMessageMock.cleanup()
 
 		fireEvent.click(suggestion)
 
@@ -1284,9 +1645,163 @@ describe("ChatView - Follow-up Suggestions", () => {
 				askResponse: "messageResponse",
 				text: "Use invalid mode",
 				images: [],
+				segments: [{ text: "Use invalid mode", source: "generated" }],
 			})
 		})
 		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "mode" }))
+	})
+
+	it("ignores a blank or missing suggestion answer instead of crashing (issue #1226)", async () => {
+		const { getAllByTestId } = renderChatView()
+
+		// JSON.stringify drops `answer: undefined`, mirroring how the extension
+		// delivers a malformed follow-up suggestion (no `answer` property).
+		mockPostMessage({
+			mode: "ask",
+			customModes: [],
+			clineMessages: [
+				{
+					type: "say",
+					say: "task",
+					ts: Date.now() - 1000,
+					text: "Initial task",
+				},
+				{
+					type: "ask",
+					ask: "followup",
+					ts: Date.now(),
+					text: JSON.stringify({
+						question: "Pick one?",
+						suggest: [{ answer: undefined }, { answer: "Valid answer" }],
+					}),
+					partial: false,
+				},
+			],
+		})
+
+		const suggestionButtons = await waitFor(() => {
+			const buttons = getAllByTestId("followup-suggestion")
+			if (buttons.length !== 2) {
+				throw new Error(`expected 2 suggestion buttons, got ${buttons.length}`)
+			}
+			return buttons
+		})
+		vscodePostMessageMock.cleanup()
+
+		// Clicking the blank suggestion must be ignored: no response is sent and
+		// no undefined value is pushed into the input state.
+		fireEvent.click(suggestionButtons[0])
+
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "askResponse" }))
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "mode" }))
+		// The ignored click must not mark the follow-up as answered either.
+		expect(suggestionButtons[0].closest('[data-testid="chat-row"]')?.getAttribute("data-answered")).toBe("false")
+
+		// The valid suggestion still sends its answer.
+		fireEvent.click(suggestionButtons[1])
+
+		await waitFor(() => {
+			expect(vscode.postMessage).toHaveBeenCalledWith({
+				type: "askResponse",
+				askResponse: "messageResponse",
+				text: "Valid answer",
+				images: [],
+				segments: [{ text: "Valid answer", source: "generated" }],
+			})
+		})
+	})
+
+	it("appends a valid suggestion to the input on shift-click without sending it (issue #1226)", async () => {
+		const { getByTestId, getByRole } = renderChatView()
+
+		mockPostMessage({
+			mode: "ask",
+			customModes: [],
+			clineMessages: [
+				{
+					type: "say",
+					say: "task",
+					ts: Date.now() - 1000,
+					text: "Initial task",
+				},
+				{
+					type: "ask",
+					ask: "followup",
+					ts: Date.now(),
+					text: JSON.stringify({
+						question: "Pick one?",
+						suggest: [{ answer: undefined }, { answer: "Copy me" }],
+					}),
+					partial: false,
+				},
+			],
+		})
+
+		const suggestion = await waitFor(() => getByRole("button", { name: "Copy me" }))
+		vscodePostMessageMock.cleanup()
+
+		// Pre-fill the draft, then shift-click ("Copy to input") the valid suggestion.
+		const input = getByTestId("chat-textarea").querySelector("input")
+		if (!input) {
+			throw new Error("expected the chat input to be rendered")
+		}
+
+		fireEvent.change(input, { target: { value: "Draft text" } })
+
+		fireEvent.click(suggestion, { shiftKey: true })
+
+		// The answer is appended to the existing draft instead of being sent.
+		// JSDOM strips line breaks from <input> values (HTML spec "strip newlines"),
+		// so the appended "\n" is absent from the DOM value.
+		await waitFor(() => expect(input.value).toBe("Draft text Copy me"))
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "askResponse" }))
+
+		// With an empty draft the answer is set as-is (no dangling "\n" prefix).
+		fireEvent.change(input, { target: { value: "" } })
+		fireEvent.click(suggestion, { shiftKey: true })
+		await waitFor(() => expect(input.value).toBe("Copy me"))
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "askResponse" }))
+	})
+
+	it("trims a padded suggestion answer before appending it on shift-click (issue #1226)", async () => {
+		const { getByTestId, getByRole } = renderChatView()
+
+		mockPostMessage({
+			mode: "ask",
+			customModes: [],
+			clineMessages: [
+				{
+					type: "say",
+					say: "task",
+					ts: Date.now() - 1000,
+					text: "Initial task",
+				},
+				{
+					type: "ask",
+					ask: "followup",
+					ts: Date.now(),
+					text: JSON.stringify({
+						question: "Pick one?",
+						suggest: [{ answer: "  Padded  " }],
+					}),
+					partial: false,
+				},
+			],
+		})
+
+		const suggestion = await waitFor(() => getByRole("button", { name: "Padded" }))
+		vscodePostMessageMock.cleanup()
+
+		const input = getByTestId("chat-textarea").querySelector("input")
+		if (!input) {
+			throw new Error("expected the chat input to be rendered")
+		}
+
+		// The padded answer reaches the input trimmed (issue #1226).
+		fireEvent.click(suggestion, { shiftKey: true })
+
+		await waitFor(() => expect(input.value).toBe("Padded"))
+		expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "askResponse" }))
 	})
 })
 

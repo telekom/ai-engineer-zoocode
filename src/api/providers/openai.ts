@@ -1,13 +1,18 @@
 import { Anthropic } from "@anthropic-ai/sdk"
 import OpenAI, { AzureOpenAI } from "openai"
-import axios from "axios"
+// import axios from "axios"
 
 import {
 	type ModelInfo,
+	providerIdentifiers,
 	azureOpenAiDefaultApiVersion,
+	isAzureAiInferenceBaseUrl,
+	isAzureOpenAiBaseUrl,
 	openAiModelInfoSaneDefaults,
 	DEEP_SEEK_DEFAULT_TEMPERATURE,
+	DEFAULT_OPEN_AI_STRICT_TOOL_SCHEMAS,
 	OPENAI_AZURE_AI_INFERENCE_PATH,
+	parseOpenAiExtraBody,
 } from "@roo-code/types"
 
 import type { ApiHandlerOptions } from "../../shared/api"
@@ -15,15 +20,52 @@ import type { ApiHandlerOptions } from "../../shared/api"
 import { TagMatcher } from "../../utils/tag-matcher"
 
 import { convertToOpenAiMessages } from "../transform/openai-format"
+import { sanitizeSurrogates } from "../transform/sanitize-surrogates"
 import { convertToR1Format } from "../transform/r1-format"
+import { isOSeriesModelId } from "./utils/is-o-series-model"
+import { buildResponsesRequest } from "./utils/openai-compatible-responses"
+import { processResponsesApiStream, createUsageNormalizer } from "../transform/responses-api-stream"
 import { ApiStream, ApiStreamUsageChunk } from "../transform/stream"
+import { assertResponsesApiSuccess } from "../transform/responses-api-error"
+import {
+	readResponsesReasoningItem,
+	responsesReasoningScope,
+	type ScopedResponsesReasoningItem,
+} from "../transform/responses-api-reasoning"
+import { OutputTokenLimitError } from "./utils/output-token-limit-error"
 import { getModelParams } from "../transform/model-params"
 
-import { DEFAULT_HEADERS } from "./constants"
+import { DEFAULT_HEADERS, NOT_PROVIDED } from "./constants"
 import { BaseProvider } from "./base-provider"
 import type { SingleCompletionHandler, ApiHandlerCreateMessageMetadata, CompletePromptOptions } from "../index"
 import { handleOpenAIError } from "./utils/error-handler"
 import { extractReasoningFromDelta } from "./utils/extract-reasoning"
+import {
+	bridgeExternalAbortSignal,
+	createAbortError,
+	isRequestAborted,
+	hasUsableTimeout,
+	toSdkTimeoutMs,
+} from "./utils/abort-signal"
+
+function isAzureV1BaseUrl(baseUrl?: string): boolean {
+	try {
+		return /\/openai\/v1\/?$/.test(new URL(baseUrl ?? "").pathname)
+	} catch {
+		return false
+	}
+}
+
+type OpenAiUsage =
+	| {
+			prompt_tokens?: number
+			completion_tokens?: number
+			cache_creation_input_tokens?: number
+			cache_read_input_tokens?: unknown
+			prompt_tokens_details?: { cached_tokens?: unknown } | null
+	  }
+	| null
+	| undefined
 
 // TODO: Rename this to OpenAICompatibleHandler. Also, I think the
 // `OpenAINativeHandler` can subclass from this, since it's obviously
@@ -32,23 +74,42 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 	protected options: ApiHandlerOptions
 	protected client: OpenAI
 	private readonly providerName = "OpenAI"
+	private readonly extraBody: Record<string, unknown>
+	private responsesReasoning: OpenAI.Responses.ResponseReasoningItem[] = []
 
 	constructor(options: ApiHandlerOptions) {
 		super()
 		this.options = options
+		this.extraBody = parseOpenAiExtraBody(options.openAiExtraBody).data
 
 		const baseURL = this.options.openAiBaseUrl || "https://api.openai.com/v1"
-		const apiKey = this.options.openAiApiKey ?? "not-provided"
+		const apiKey = this.options.openAiApiKey ?? NOT_PROVIDED
 		const isAzureAiInference = this._isAzureAiInference(this.options.openAiBaseUrl)
-		const urlHost = this._getUrlHost(this.options.openAiBaseUrl)
-		const isAzureOpenAi = urlHost === "azure.com" || urlHost.endsWith(".azure.com") || options.openAiUseAzure
+		const isAzureOpenAi = isAzureOpenAiBaseUrl(this.options.openAiBaseUrl, options.openAiUseAzure)
 
 		const headers = {
 			...DEFAULT_HEADERS,
 			...(this.options.openAiHeaders || {}),
 		}
 
-		if (isAzureAiInference) {
+		const isAzureV1 = isAzureV1BaseUrl(baseURL)
+		if (isAzureAiInference && this.options.openAiUseResponsesApi) {
+			throw new Error(
+				"Responses API requires an /openai/v1 base URL for Azure AI Inference. Update the Base URL or disable Use Responses API.",
+			)
+		}
+		if (isAzureV1 || (isAzureOpenAi && this.options.openAiUseResponsesApi && !this.options.azureApiVersion)) {
+			// Azure's v1 API supports Responses without a dated api-version parameter.
+			const responsesBaseURL = isAzureV1
+				? baseURL
+				: `${baseURL.replace(/\/openai\/?$/i, "").replace(/\/$/, "")}/openai/v1`
+			this.client = new OpenAI({
+				baseURL: responsesBaseURL,
+				apiKey,
+				defaultHeaders: headers,
+				timeout: this.timeoutMs,
+			})
+		} else if (isAzureAiInference) {
 			// Azure AI Inference Service (e.g., for DeepSeek) uses a different path structure
 			this.client = new OpenAI({
 				baseURL,
@@ -60,8 +121,9 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 		} else if (isAzureOpenAi) {
 			// Azure API shape slightly differs from the core API shape:
 			// https://github.com/openai/openai-node?tab=readme-ov-file#microsoft-azure-openai
+			const azureBaseURL = `${baseURL.replace(/\/openai\/?$/i, "").replace(/\/$/, "")}/openai`
 			this.client = new AzureOpenAI({
-				baseURL,
+				baseURL: azureBaseURL,
 				apiKey,
 				apiVersion: this.options.azureApiVersion || azureOpenAiDefaultApiVersion,
 				defaultHeaders: headers,
@@ -82,21 +144,35 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 		messages: Anthropic.Messages.MessageParam[],
 		metadata?: ApiHandlerCreateMessageMetadata,
 	): ApiStream {
+		const modelId = this.options.openAiModelId ?? ""
+		// Opt-in Responses API path: some OpenAI-compatible endpoints (e.g. Azure
+		// OpenAI deployments of reasoning models behind corporate gateways) reject
+		// `reasoning_effort` combined with function tools on /chat/completions and
+		// require /responses instead.
+		if (this.options.openAiUseResponsesApi) {
+			yield* this.handleResponsesApiMessage(systemPrompt, messages, metadata)
+			return
+		}
+
 		const { info: modelInfo, reasoning } = this.getModel()
 		const modelUrl = this.options.openAiBaseUrl ?? ""
-		const modelId = this.options.openAiModelId ?? ""
-		const enabledR1Format = this.options.openAiR1FormatEnabled ?? false
+		// Stryker disable next-line LogicalOperator: equivalent. An unset option makes `&&`
+		// yield undefined, which the parameter default in convertToolsForOpenAI turns back into
+		// the same strict value as `??`.
+		const strictToolSchemas = this.options.openAiStrictToolSchemas ?? DEFAULT_OPEN_AI_STRICT_TOOL_SCHEMAS
 		const isAzureAiInference = this._isAzureAiInference(modelUrl)
-		const deepseekReasoner = modelId.includes("deepseek-reasoner") || enabledR1Format
+		const deepseekReasoner = this.usesR1Format(modelId)
 
-		if (modelId.includes("o1") || modelId.includes("o3") || modelId.includes("o4")) {
+		if (isOSeriesModelId(modelId)) {
 			yield* this.handleO3FamilyMessage(modelId, systemPrompt, messages, metadata)
 			return
 		}
 
 		let systemMessage: OpenAI.Chat.ChatCompletionSystemMessageParam = {
 			role: "system",
-			content: systemPrompt,
+			// Sanitize lone UTF-16 surrogates: providers validating the JSON body
+			// (e.g. DeepSeek) reject the whole request otherwise. See #461.
+			content: sanitizeSurrogates(systemPrompt),
 		}
 
 		if (this.options.openAiStreamingEnabled ?? true) {
@@ -111,7 +187,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 						content: [
 							{
 								type: "text",
-								text: systemPrompt,
+								text: sanitizeSurrogates(systemPrompt),
 								// @ts-ignore-next-line
 								cache_control: { type: "ephemeral" },
 							},
@@ -150,7 +226,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 
 			const isGrokXAI = this._isGrokXAI(this.options.openAiBaseUrl)
 
-			const requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming = {
+			let requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming = {
 				model: modelId,
 				// Some OpenAI-Compatible models (e.g. claude-opus-4-7, claude-opus-4-8) reject
 				// `temperature` as deprecated/unsupported, so honor the model's `supportsTemperature`
@@ -165,20 +241,21 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 				stream: true as const,
 				...(isGrokXAI ? {} : { stream_options: { include_usage: true } }),
 				...(reasoning && reasoning),
-				tools: this.convertToolsForOpenAI(metadata?.tools),
+				tools: this.convertToolsForOpenAI(metadata?.tools, strictToolSchemas),
 				tool_choice: metadata?.tool_choice,
 				parallel_tool_calls: metadata?.parallelToolCalls ?? true,
 			}
 
 			// Add max_tokens if needed
 			this.addMaxTokensIfNeeded(requestOptions, modelInfo)
+			requestOptions = this.withExtraBody(requestOptions)
 
 			let stream
 			try {
-				stream = await this.client.chat.completions.create(
-					requestOptions,
-					isAzureAiInference ? { path: OPENAI_AZURE_AI_INFERENCE_PATH } : {},
-				)
+				stream = await this.client.chat.completions.create(requestOptions, {
+					signal: metadata?.abortSignal,
+					...(isAzureAiInference ? { path: OPENAI_AZURE_AI_INFERENCE_PATH } : {}),
+				})
 			} catch (error) {
 				throw handleOpenAIError(error, this.providerName)
 			}
@@ -199,15 +276,15 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 				const delta = chunk.choices?.[0]?.delta ?? {}
 				const finishReason = chunk.choices?.[0]?.finish_reason
 
+				const reasoningText = extractReasoningFromDelta(delta)
+				if (reasoningText) {
+					yield { type: "reasoning", text: reasoningText }
+				}
+
 				if (delta.content) {
 					for (const chunk of matcher.update(delta.content)) {
 						yield chunk
 					}
-				}
-
-				const reasoningText = extractReasoningFromDelta(delta)
-				if (reasoningText) {
-					yield { type: "reasoning", text: reasoningText }
 				}
 
 				yield* this.processToolCalls(delta, finishReason, activeToolCallIds)
@@ -225,26 +302,28 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 				yield this.processUsageMetrics(lastUsage, modelInfo)
 			}
 		} else {
-			const requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
+			let requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
 				model: modelId,
 				messages: deepseekReasoner
 					? convertToR1Format([{ role: "user", content: systemPrompt }, ...messages])
 					: [systemMessage, ...convertToOpenAiMessages(messages)],
+				...reasoning,
 				// Tools are always present (minimum ALWAYS_AVAILABLE_TOOLS)
-				tools: this.convertToolsForOpenAI(metadata?.tools),
+				tools: this.convertToolsForOpenAI(metadata?.tools, strictToolSchemas),
 				tool_choice: metadata?.tool_choice,
 				parallel_tool_calls: metadata?.parallelToolCalls ?? true,
 			}
 
 			// Add max_tokens if needed
 			this.addMaxTokensIfNeeded(requestOptions, modelInfo)
+			requestOptions = this.withExtraBody(requestOptions)
 
 			let response
 			try {
-				response = await this.client.chat.completions.create(
-					requestOptions,
-					this._isAzureAiInference(modelUrl) ? { path: OPENAI_AZURE_AI_INFERENCE_PATH } : {},
-				)
+				response = await this.client.chat.completions.create(requestOptions, {
+					signal: metadata?.abortSignal,
+					...(this._isAzureAiInference(modelUrl) ? { path: OPENAI_AZURE_AI_INFERENCE_PATH } : {}),
+				})
 			} catch (error) {
 				throw handleOpenAIError(error, this.providerName)
 			}
@@ -273,14 +352,128 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 		}
 	}
 
-	protected processUsageMetrics(usage: any, _modelInfo?: ModelInfo): ApiStreamUsageChunk {
+	/** Sends the opt-in Responses request through the shared input and stream transforms. */
+	private async *handleResponsesApiMessage(
+		systemPrompt: string,
+		messages: Anthropic.Messages.MessageParam[],
+		metadata?: ApiHandlerCreateMessageMetadata,
+	): ApiStream {
+		this.responsesReasoning = []
+		const { info: modelInfo, reasoning } = this.getModel()
+		// Stryker disable next-line LogicalOperator: equivalent. An unset option makes `&&`
+		// yield undefined, which the parameter default in convertToolsForOpenAI turns back into
+		// the same strict value as `??`.
+		const strictToolSchemas = this.options.openAiStrictToolSchemas ?? DEFAULT_OPEN_AI_STRICT_TOOL_SCHEMAS
+
+		const reasoningItems = new Map<string, OpenAI.Responses.ResponseReasoningItem>()
+		const captureReasoning = (value: unknown) => {
+			const item = readResponsesReasoningItem(value)
+			if (item) reasoningItems.set(item.id, item)
+		}
+		const body = buildResponsesRequest({
+			options: this.options,
+			modelInfo,
+			reasoning,
+			systemPrompt,
+			messages,
+			metadata,
+			tools: this.convertToolsForOpenAI(metadata?.tools, strictToolSchemas),
+			extraBody: this.extraBody,
+			reasoningScope: responsesReasoningScope(this.client.baseURL),
+		})
+
+		// Bridge the external abort signal only after every throw-prone part of
+		// request construction has run, so a construction failure cannot leak a
+		// listener on the caller's long-lived signal.
+		const { signal: abortSignal, dispose: removeExternalAbortListener } = bridgeExternalAbortSignal(
+			metadata?.abortSignal,
+		)
+
+		try {
+			const requestOptions = abortSignal ? { signal: abortSignal } : undefined
+			if (body.stream) {
+				const stream = await this.client.responses.create({ ...body, stream: true }, requestOptions)
+				let completed = false
+				yield* processResponsesApiStream(stream, createUsageNormalizer(), {
+					onOutputItem: captureReasoning,
+					onCompleted: (output) => {
+						completed = true
+						if (output) {
+							reasoningItems.clear()
+							output.forEach(captureReasoning)
+						}
+					},
+				})
+				if (!completed) throw new Error("Responses API stream ended before a completed response")
+			} else {
+				const response = await this.client.responses.create({ ...body, stream: false }, requestOptions)
+				assertResponsesApiSuccess(response)
+				for (const item of response.output) {
+					captureReasoning(item)
+					if (item.type === "message") {
+						for (const content of item.content) {
+							if (content.type === "output_text") yield { type: "text", text: content.text }
+						}
+					} else if (item.type === "function_call") {
+						yield { type: "tool_call", id: item.call_id, name: item.name, arguments: item.arguments }
+					} else if (item.type === "reasoning") {
+						for (const summary of item.summary ?? []) yield { type: "reasoning", text: summary.text }
+					}
+				}
+				const usage = createUsageNormalizer()(response.usage)
+				if (usage) yield usage
+			}
+			this.responsesReasoning = [...reasoningItems.values()]
+		} catch (error) {
+			if (error instanceof OutputTokenLimitError) throw error
+			if (isRequestAborted(error, abortSignal)) throw createAbortError(this.providerName)
+			throw handleOpenAIError(error, this.providerName)
+		} finally {
+			removeExternalAbortListener()
+		}
+	}
+
+	getReasoningDetails(): ScopedResponsesReasoningItem[] | undefined {
+		if (!this.options.openAiUseResponsesApi || !this.responsesReasoning.length) return undefined
+		const endpoint = responsesReasoningScope(this.client.baseURL)
+		return structuredClone(this.responsesReasoning).map((item) => ({
+			...item,
+			format: "openai-responses-v1" as const,
+			provider: providerIdentifiers.openai,
+			endpoint,
+		}))
+	}
+
+	// @ts-ignore
+	protected processUsageMetrics(usage: OpenAiUsage, _modelInfo?: ModelInfo): ApiStreamUsageChunk {
+		const inputTokens = usage?.prompt_tokens || 0
+		const reportedCacheReadTokens = usage?.cache_read_input_tokens ?? usage?.prompt_tokens_details?.cached_tokens
+		const cacheReadTokens =
+			typeof reportedCacheReadTokens === "number" &&
+			Number.isFinite(reportedCacheReadTokens) &&
+			Number.isInteger(reportedCacheReadTokens) &&
+			reportedCacheReadTokens >= 0 &&
+			// Proxy-specific counters may exclude cache reads from prompt_tokens.
+			// Only OpenAI's nested cached_tokens must be a subset of prompt_tokens.
+			(usage?.cache_read_input_tokens != null || reportedCacheReadTokens <= inputTokens)
+				? reportedCacheReadTokens || undefined
+				: undefined
+
 		return {
 			type: "usage",
-			inputTokens: usage?.prompt_tokens || 0,
+			inputTokens,
 			outputTokens: usage?.completion_tokens || 0,
 			cacheWriteTokens: usage?.cache_creation_input_tokens || undefined,
-			cacheReadTokens: usage?.cache_read_input_tokens || undefined,
+			cacheReadTokens,
 		}
+	}
+
+	// Single gate for everything that depends on the R1 request format: message
+	// conversion in createMessage() and reasoning retention in getModel(). Both
+	// must agree, otherwise reasoning is converted for the request but stripped
+	// from the follow-up context (or vice versa).
+	private usesR1Format(modelId: string): boolean {
+		return modelId.includes("deepseek-reasoner") || (this.options.openAiR1FormatEnabled ?? false)
 	}
 
 	override getModel() {
@@ -290,25 +483,68 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			format: "openai",
 			modelId: id,
 			model: info,
-			settings: this.options,
+			// OpenAI Compatible edits effort in custom model info. The shared top-level
+			// setting may be left over from another provider and must not override it.
+			settings: { ...this.options, reasoningEffort: info.reasoningEffort },
 			defaultTemperature: 0,
 		})
-		return { id, info, ...params }
+		// Local OpenAI-compatible reasoning models (llama.cpp, LM Studio, Ollama)
+		// stream reasoning_content, but Zoo Code strips it from the follow-up context
+		// unless info.preserveReasoning is set. Whenever createMessage() treats the
+		// model as R1 (deepseek-reasoner id or the R1 format toggle), also treat it
+		// as preserving reasoning so the chain is fed back.
+		return {
+			id,
+			info: this.usesR1Format(id) ? { ...info, preserveReasoning: true } : info,
+			...params,
+		}
 	}
 
 	async completePrompt(prompt: string, options?: CompletePromptOptions): Promise<string> {
 		try {
+			if (this.options.openAiUseResponsesApi) {
+				const model = this.getModel()
+				const body = buildResponsesRequest({
+					options: { ...this.options, openAiStreamingEnabled: false },
+					modelInfo: model.info,
+					reasoning: model.reasoning,
+					systemPrompt: "",
+					messages: [{ role: "user", content: prompt }],
+					tools: undefined,
+					extraBody: this.extraBody,
+					reasoningScope: responsesReasoningScope(this.client.baseURL),
+				})
+				const response = await this.client.responses.create(
+					{ ...body, stream: false },
+					{
+						...(options?.abortSignal ? { signal: options.abortSignal } : {}),
+						...(hasUsableTimeout(options?.timeoutMs) ? { timeout: toSdkTimeoutMs(options.timeoutMs) } : {}),
+					},
+				)
+				assertResponsesApiSuccess(response)
+				return response.output
+					.flatMap((item) =>
+						item.type === "message"
+							? item.content
+									.filter((content) => content.type === "output_text")
+									.map((content) => content.text)
+							: [],
+					)
+					.join("")
+			}
 			const isAzureAiInference = this._isAzureAiInference(this.options.openAiBaseUrl)
 			const model = this.getModel()
 			const modelInfo = model.info
 
-			const requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
+			let requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
 				model: model.id,
 				messages: [{ role: "user", content: prompt }],
+				...model.reasoning,
 			}
 
 			// Add max_tokens if needed
 			this.addMaxTokensIfNeeded(requestOptions, modelInfo)
+			requestOptions = this.withExtraBody(requestOptions)
 
 			let response
 			try {
@@ -322,6 +558,8 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 
 			return response.choices?.[0]?.message.content || ""
 		} catch (error) {
+			if (error instanceof OutputTokenLimitError) throw error
+			if (isRequestAborted(error, options?.abortSignal)) throw createAbortError(this.providerName)
 			if (error instanceof Error) {
 				const wrapped = new Error(`${this.providerName} completion error: ${error.message}`, { cause: error })
 				const source = error as Error & { status?: number; errorDetails?: unknown; code?: unknown }
@@ -342,27 +580,31 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 		messages: Anthropic.Messages.MessageParam[],
 		metadata?: ApiHandlerCreateMessageMetadata,
 	): ApiStream {
-		const modelInfo = this.getModel().info
+		const { info: modelInfo, reasoning } = this.getModel()
 		const methodIsAzureAiInference = this._isAzureAiInference(this.options.openAiBaseUrl)
+		// Stryker disable next-line LogicalOperator: equivalent. An unset option makes `&&`
+		// yield undefined, which the parameter default in convertToolsForOpenAI turns back into
+		// the same strict value as `??`.
+		const strictToolSchemas = this.options.openAiStrictToolSchemas ?? DEFAULT_OPEN_AI_STRICT_TOOL_SCHEMAS
 
 		if (this.options.openAiStreamingEnabled ?? true) {
 			const isGrokXAI = this._isGrokXAI(this.options.openAiBaseUrl)
 
-			const requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming = {
+			let requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming = {
 				model: modelId,
 				messages: [
 					{
 						role: "developer",
-						content: `Formatting re-enabled\n${systemPrompt}`,
+						content: sanitizeSurrogates(`Formatting re-enabled\n${systemPrompt}`),
 					},
 					...convertToOpenAiMessages(messages),
 				],
 				stream: true,
 				...(isGrokXAI ? {} : { stream_options: { include_usage: true } }),
-				reasoning_effort: modelInfo.reasoningEffort as "low" | "medium" | "high" | undefined,
+				...reasoning,
 				temperature: undefined,
 				// Tools are always present (minimum ALWAYS_AVAILABLE_TOOLS)
-				tools: this.convertToolsForOpenAI(metadata?.tools),
+				tools: this.convertToolsForOpenAI(metadata?.tools, strictToolSchemas),
 				tool_choice: metadata?.tool_choice,
 				parallel_tool_calls: metadata?.parallelToolCalls ?? true,
 			}
@@ -371,32 +613,33 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			// but they do support max_completion_tokens (the modern OpenAI parameter)
 			// This allows O3 models to limit response length when includeMaxTokens is enabled
 			this.addMaxTokensIfNeeded(requestOptions, modelInfo)
+			requestOptions = this.withExtraBody(requestOptions)
 
 			let stream
 			try {
-				stream = await this.client.chat.completions.create(
-					requestOptions,
-					methodIsAzureAiInference ? { path: OPENAI_AZURE_AI_INFERENCE_PATH } : {},
-				)
+				stream = await this.client.chat.completions.create(requestOptions, {
+					signal: metadata?.abortSignal,
+					...(methodIsAzureAiInference ? { path: OPENAI_AZURE_AI_INFERENCE_PATH } : {}),
+				})
 			} catch (error) {
 				throw handleOpenAIError(error, this.providerName)
 			}
 
 			yield* this.handleStreamResponse(stream)
 		} else {
-			const requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
+			let requestOptions: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
 				model: modelId,
 				messages: [
 					{
 						role: "developer",
-						content: `Formatting re-enabled\n${systemPrompt}`,
+						content: sanitizeSurrogates(`Formatting re-enabled\n${systemPrompt}`),
 					},
 					...convertToOpenAiMessages(messages),
 				],
-				reasoning_effort: modelInfo.reasoningEffort as "low" | "medium" | "high" | undefined,
+				...reasoning,
 				temperature: undefined,
 				// Tools are always present (minimum ALWAYS_AVAILABLE_TOOLS)
-				tools: this.convertToolsForOpenAI(metadata?.tools),
+				tools: this.convertToolsForOpenAI(metadata?.tools, strictToolSchemas),
 				tool_choice: metadata?.tool_choice,
 				parallel_tool_calls: metadata?.parallelToolCalls ?? true,
 			}
@@ -405,13 +648,14 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			// but they do support max_completion_tokens (the modern OpenAI parameter)
 			// This allows O3 models to limit response length when includeMaxTokens is enabled
 			this.addMaxTokensIfNeeded(requestOptions, modelInfo)
+			requestOptions = this.withExtraBody(requestOptions)
 
 			let response
 			try {
-				response = await this.client.chat.completions.create(
-					requestOptions,
-					methodIsAzureAiInference ? { path: OPENAI_AZURE_AI_INFERENCE_PATH } : {},
-				)
+				response = await this.client.chat.completions.create(requestOptions, {
+					signal: metadata?.abortSignal,
+					...(methodIsAzureAiInference ? { path: OPENAI_AZURE_AI_INFERENCE_PATH } : {}),
+				})
 			} catch (error) {
 				throw handleOpenAIError(error, this.providerName)
 			}
@@ -457,11 +701,7 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			}
 
 			if (chunk.usage) {
-				yield {
-					type: "usage",
-					inputTokens: chunk.usage.prompt_tokens || 0,
-					outputTokens: chunk.usage.completion_tokens || 0,
-				}
+				yield this.processUsageMetrics(chunk.usage)
 			}
 		}
 	}
@@ -508,20 +748,19 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 
 	protected _getUrlHost(baseUrl?: string): string {
 		try {
-			return new URL(baseUrl ?? "").host
-		} catch (error) {
+			return new URL(baseUrl ?? "").hostname
+		} catch {
 			return ""
 		}
 	}
 
 	private _isGrokXAI(baseUrl?: string): boolean {
 		const urlHost = this._getUrlHost(baseUrl)
-		return urlHost.includes("x.ai")
+		return urlHost === "api.x.ai" || urlHost.endsWith(".x.ai")
 	}
 
 	protected _isAzureAiInference(baseUrl?: string): boolean {
-		const urlHost = this._getUrlHost(baseUrl)
-		return urlHost.endsWith(".services.ai.azure.com")
+		return isAzureAiInferenceBaseUrl(baseUrl) && !isAzureV1BaseUrl(baseUrl)
 	}
 
 	/**
@@ -541,6 +780,10 @@ export class OpenAiHandler extends BaseProvider implements SingleCompletionHandl
 			// Using max_completion_tokens as max_tokens is deprecated
 			requestOptions.max_completion_tokens = this.options.modelMaxTokens || modelInfo.maxTokens
 		}
+	}
+
+	private withExtraBody<T extends object>(requestOptions: T): T {
+		return { ...this.extraBody, ...requestOptions }
 	}
 }
 
@@ -577,14 +820,27 @@ export async function getOpenAiModels(baseUrl?: string, apiKey?: string, openAiH
 		else url = trimmedBaseUrl + "/models"
 
 		const response = await fetch(url, config)
-		let json_res: any = await response.json()
+		const json_res: unknown = await response.json()
 		let modelsArray = []
-		// AIE chat proxy returned models with .name property where as AIFS returns model with .id property, this change ensures models show up with chat as well as plugin proxy
-		if (trimmedBaseUrl.includes("aie")) modelsArray = json_res.map((model: any) => model.name) || []
-		else modelsArray = json_res.data.map((model: any) => model.id) || []
+
+		// AIFS returns model with .id property
+		const data = typeof json_res === "object" && json_res !== null && "data" in json_res ? (json_res as { data?: unknown }).data : undefined
+    	modelsArray = Array.isArray(data)
+        ? data
+              .map((model) =>
+                  typeof model === "object" &&
+                  model !== null &&
+                  "id" in model
+                      ? String(model.id)
+                      : "",
+              )
+              .filter(Boolean)
+        : []
+
+		// modelsArray = json_res.data.map((model: any) => model.id) || []
 
 		return [...new Set<string>(modelsArray)]
-	} catch (error) {
+	} catch {
 		return []
 	}
 }

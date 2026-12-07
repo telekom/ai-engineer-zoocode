@@ -15,7 +15,7 @@ if (fs.existsSync(envPath)) {
 	}
 }
 
-import type { CloudUserInfo, AuthState } from "@roo-code/types"
+import { isTelemetryOptedIn } from "@roo-code/types"
 import { CloudService } from "@roo-code/cloud"
 import { TelemetryService, PostHogTelemetryClient } from "@roo-code/telemetry"
 import { customToolRegistry } from "@roo-code/core"
@@ -27,14 +27,19 @@ import { initializeNetworkProxy } from "./utils/networkProxy"
 import { Package } from "./shared/package"
 import { formatLanguage } from "./shared/language"
 import { ContextProxy } from "./core/config/ContextProxy"
+import { setPersistenceTraceSink, tracePersistenceEvent } from "./core/task-persistence/persistenceTrace"
 import { ClineProvider } from "./core/webview/ClineProvider"
+import { registerCopilotModelBroadcast } from "./services/language-models/copilotModelBroadcast"
+import { ClineProviderFactory } from "./core/webview/ClineProviderFactory"
+import { WebviewFocusTracker } from "./core/webview/WebviewFocusTracker"
 import { DIFF_VIEW_URI_SCHEME } from "./integrations/editor/DiffViewProvider"
 import { Terminal } from "./integrations/terminal/Terminal"
 import { TerminalRegistry } from "./integrations/terminal/TerminalRegistry"
 import { openAiCodexOAuthManager } from "./integrations/openai-codex/oauth"
 import { kimiCodeOAuthManager } from "./integrations/kimi-code/oauth"
 import { McpServerManager } from "./services/mcp/McpServerManager"
-import { CodeIndexManager } from "./services/code-index/manager"
+import { CodeIndexManagerRegistry } from "./services/code-index/code-index-manager-registry"
+import { CodeIndexScope } from "./services/code-index/code-index-scope"
 import { MdmService } from "./services/mdm/MdmService"
 import { syncOpenAiCatalogProfiles } from "./services/openai-model-catalog"
 import { migrateSettings } from "./utils/migrateSettings"
@@ -49,6 +54,7 @@ import {
 	CodeActionProvider,
 } from "./activate"
 import { initializeI18n } from "./i18n"
+// import { buildApiHandler } from "./api"
 // import { initializeModelCacheRefresh } from "./api/providers/fetchers/modelCache"
 import { initZooCodeAuth } from "./services/zoo-code-auth"
 import { isNewerVersion } from "./utils/methods"
@@ -66,9 +72,7 @@ let outputChannel: vscode.OutputChannel
 let extensionContext: vscode.ExtensionContext
 let cloudService: CloudService | undefined
 
-let authStateChangedHandler: ((data: { state: AuthState; previousState: AuthState }) => Promise<void>) | undefined
 let settingsUpdatedHandler: (() => void) | undefined
-let userInfoHandler: ((data: { userInfo: CloudUserInfo }) => Promise<void>) | undefined
 
 /**
  * Check if we should auto-open the Zoo Code sidebar after switching to a worktree.
@@ -130,6 +134,10 @@ export async function activate(context: vscode.ExtensionContext) {
 	extensionContext = context
 	outputChannel = vscode.window.createOutputChannel(Package.outputChannel)
 	context.subscriptions.push(outputChannel)
+	// Mirror persistence trace lines (task ID + process ID) into the output
+	// channel and the console, so a restart-persistence investigation can
+	// order UI-message writer activity across extension-host restarts.
+	setPersistenceTraceSink(createDualLogger(createOutputChannelLogger(outputChannel)))
 	outputChannel.appendLine(`${Package.name} extension activated - ${JSON.stringify(Package)}`)
 
 	// Initialize network proxy configuration early, before any network requests.
@@ -181,17 +189,52 @@ export async function activate(context: vscode.ExtensionContext) {
 	}
 
 	const contextProxy = await ContextProxy.getInstance(context)
+	const updateTelemetryState = () => {
+		const telemetrySetting = contextProxy.getGlobalState("telemetrySetting") ?? "unset"
+		TelemetryService.instance.updateTelemetryState(
+			isTelemetryOptedIn(telemetrySetting) && vscode.env.isTelemetryEnabled,
+		)
+	}
+
+	updateTelemetryState()
+
+	// React live to VS Code's global telemetry toggle (recommended over only reading
+	// telemetry.telemetryLevel, which PostHogTelemetryClient still checks as a secondary gate).
+	// vscode.env.isTelemetryEnabled is ANDed in directly because the deprecated
+	// telemetry.telemetryLevel setting the client checks doesn't reflect this live event.
+	context.subscriptions.push(
+		vscode.env.onDidChangeTelemetryEnabled(() => {
+			updateTelemetryState()
+
+			// Push the new vscode.env.isTelemetryEnabled value to the webview too, so its
+			// own PostHog client (gated separately in TelemetryClient.ts) can't keep
+			// sending events after the global toggle flips off mid-session.
+			void ClineProvider.getVisibleInstance()?.postStateToWebviewWithoutClineMessages()
+		}),
+	)
+
+	context.subscriptions.push(
+		registerCopilotModelBroadcast({
+			getTargets: () => ClineProvider.getAllInstances(),
+			log: (message) => outputChannel.appendLine(message),
+		}),
+	)
+
+	const codeIndexScope = new CodeIndexScope(context)
+	context.subscriptions.push(codeIndexScope)
+	try {
+		codeIndexScope.init()
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error)
+		outputChannel.appendLine(`[CodeIndexScope] Failed to initialize: ${message}`)
+	}
 
 	// Initialize code index managers for all workspace folders.
-	const codeIndexManagers: CodeIndexManager[] = []
-
 	if (vscode.workspace.workspaceFolders) {
 		for (const folder of vscode.workspace.workspaceFolders) {
-			const manager = CodeIndexManager.getInstance(context, folder.uri.fsPath)
+			const manager = CodeIndexManagerRegistry.getOrCreate(context, folder.uri.fsPath)
 
 			if (manager) {
-				codeIndexManagers.push(manager)
-
 				// Initialize in background; do not block extension activation
 				void manager.initialize(contextProxy).catch((error) => {
 					const message = error instanceof Error ? error.message : String(error)
@@ -206,28 +249,24 @@ export async function activate(context: vscode.ExtensionContext) {
 	}
 
 	// Initialize the provider *before* the Roo Code Cloud service.
-	const provider = new ClineProvider(context, outputChannel, "sidebar", contextProxy, mdmService)
+	const webviewFocusTracker = new WebviewFocusTracker()
+	context.subscriptions.push(webviewFocusTracker)
+	const provider = new ClineProvider(context, outputChannel, "sidebar", contextProxy, webviewFocusTracker, mdmService)
 
 	// Initialize Roo Code Cloud service.
-	const postStateListener = () => ClineProvider.getVisibleInstance()?.postStateToWebviewWithoutClineMessages()
-
-	authStateChangedHandler = async (_data: { state: AuthState; previousState: AuthState }) => {
-		postStateListener()
-	}
-
-	settingsUpdatedHandler = async () => {
-		postStateListener()
-	}
-
-	userInfoHandler = async ({ userInfo }: { userInfo: CloudUserInfo }) => {
-		postStateListener()
+	settingsUpdatedHandler = () => {
+		void ClineProvider.getVisibleInstance()
+			?.postStateToWebviewWithoutClineMessages()
+			.catch((error) => {
+				outputChannel.appendLine(
+					`[CloudService] Failed to refresh state after settings update: ${error instanceof Error ? error.message : String(error)}`,
+				)
+			})
 	}
 
 	try {
 		cloudService = await CloudService.createInstance(context, cloudLogger, {
-			"auth-state-changed": authStateChangedHandler,
 			"settings-updated": settingsUpdatedHandler,
-			"user-info": userInfoHandler,
 		})
 
 		// Add to subscriptions for proper cleanup on deactivate.
@@ -308,7 +347,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		}),
 	)
 
-	registerCodeActions(context)
+	registerCodeActions(context, webviewFocusTracker)
 	registerTerminalActions(context)
 
 	// Allows other extensions to activate once Roo is ready.
@@ -383,14 +422,22 @@ export async function activate(context: vscode.ExtensionContext) {
 	nodeFetch(infoURL)
 		//@ts-ignore
 		.then(async (manifest_response) => {
-			const manifest_json: any = await manifest_response.json()
+			const manifest_json: unknown = await manifest_response.json()
 			console.log("manifest_json: ", manifest_json)
-
-			const downloadVersionRaw = manifest_json.package_version
+			const manifest = manifest_json as { package_version?: string }
+			const downloadVersionRaw = manifest.package_version
 			//Regex to extract version-number to compare with package.json version, it just filters out the -aie suffix from version
-			const versionMatch = downloadVersionRaw.match(/^v?(\d+\.\d+\.\d+(?:-\d+)?)/)
+			if (!downloadVersionRaw) {
+				throw new Error(
+					"Download version on AIE plugin proxy for Zoo Code is missing!",
+				)
+			}
+
+			const versionMatch = downloadVersionRaw.match(
+				/^v?(\d+\.\d+\.\d+(?:-\d+)?)/,
+			)
 			console.log("versionMatch: ", versionMatch)
-			let DOWNLOAD_VERSION = versionMatch ? versionMatch[1] : null
+			const DOWNLOAD_VERSION = versionMatch ? versionMatch[1] : null
 
 			if (!DOWNLOAD_VERSION) {
 				throw new Error(
@@ -426,7 +473,7 @@ export async function activate(context: vscode.ExtensionContext) {
 											fileStream.on("finish", () => resolve(vsixPath))
 										})
 									} else {
-										let err = await response.json()
+										const err = await response.json()
 										console.log("Writing file failed for Zoo code: ", err)
 										throw "response body error Zoo Code write: " + err
 									}
@@ -452,9 +499,11 @@ export async function activate(context: vscode.ExtensionContext) {
 											}
 										})
 								})
-								.catch((error: any) => {
+								.catch((error: unknown) => {
+									const message = error instanceof Error ? error.message : String(error)
+
 									vscode.window.showErrorMessage(
-										"Failed to download or install the update. for Zoo Code" + error,
+										"Failed to download or install the update. for Zoo Code" + message,
 									)
 								})
 						}
@@ -463,30 +512,32 @@ export async function activate(context: vscode.ExtensionContext) {
 				console.log("Current version of Zoo Code is greater than or equal to version to download!")
 			}
 		})
-		.catch((error: any) => {
+		.catch((error: unknown) => {
+			const message = error instanceof Error ? error.message : String(error)
 			// Show error to the user
-			vscode.window.showErrorMessage("Failed to check for Zoo Code update: " + error.message)
+			vscode.window.showErrorMessage("Failed to check for Zoo Code update: " + message)
 		})
 
-	return new API(outputChannel, provider, socketPath, enableLogging)
+	//Check and comment if it triggers popups related to Open Router
+	// void initializeModelCacheRefresh((provider) => buildApiHandler({ apiProvider: provider })).catch((error) => {
+	// 	outputChannel.appendLine(
+	// 		`[ModelCache] Background refresh initialization failed: ${error instanceof Error ? error.message : String(error)}`,
+	// 	)
+	// })
+
+	const providerFactory = new ClineProviderFactory(context, outputChannel, webviewFocusTracker)
+	return new API(outputChannel, provider, providerFactory, socketPath, enableLogging)
 }
 
 // This method is called when your extension is deactivated.
 export async function deactivate() {
+	tracePersistenceEvent("shutdown")
 	outputChannel.appendLine(`${Package.name} extension deactivated`)
 
 	if (cloudService && CloudService.hasInstance()) {
 		try {
-			if (authStateChangedHandler) {
-				CloudService.instance.off("auth-state-changed", authStateChangedHandler)
-			}
-
 			if (settingsUpdatedHandler) {
 				CloudService.instance.off("settings-updated", settingsUpdatedHandler)
-			}
-
-			if (userInfoHandler) {
-				CloudService.instance.off("user-info", userInfoHandler as any)
 			}
 
 			outputChannel.appendLine("CloudService event handlers cleaned up")
@@ -498,7 +549,18 @@ export async function deactivate() {
 	}
 
 	await McpServerManager.cleanup(extensionContext)
-	TelemetryService.instance.shutdown()
+
+	if (TelemetryService.hasInstance()) {
+		try {
+			await TelemetryService.instance.shutdown()
+		} catch (error) {
+			outputChannel.appendLine(
+				`Failed to shut down telemetry service: ${error instanceof Error ? error.message : String(error)}`,
+			)
+		}
+	}
+
 	Terminal.setTerminalProfile(undefined)
 	TerminalRegistry.cleanup()
+	CodeIndexManagerRegistry.disposeAll()
 }
