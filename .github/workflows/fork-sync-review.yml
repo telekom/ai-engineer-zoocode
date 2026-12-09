@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       UPSTREAM_TAG:
-        description: Pristine upstream tag the sync branch was built from (for example v3.80.1)
+        description: Pristine upstream tag from Zoo-Code-Org/Zoo-Code the sync was built from
         required: true
         type: string
       AIE_REF:
@@ -20,13 +20,14 @@ permissions:
 
 jobs:
   review:
-    uses: telekom/ai-engineer-fork-sync/.github/workflows/fork-sync.yml@2567100863141380d26c98fd5dc4dcbe2a3a2643
+    uses: telekom/ai-engineer-fork-sync/.github/workflows/fork-sync.yml@296d9c62591c33363fa6cf9cce2b29907bac4e40
     with:
       upstream_tag: ${{ inputs.UPSTREAM_TAG }}
       aie_ref: ${{ inputs.AIE_REF }}
       job: review
+      fork_sync_upstream_repo: Zoo-Code-Org/Zoo-Code
       fork_sync_engine_repo: telekom/ai-engineer-fork-sync
-      fork_sync_engine_ref: 2567100863141380d26c98fd5dc4dcbe2a3a2643
+      fork_sync_engine_ref: 296d9c62591c33363fa6cf9cce2b29907bac4e40
       fork_sync_cheap_model: ai-engineer/GLM-5.3-Flash
     secrets:
       PROJECT_ACCESS_TOKEN: ${{ secrets.PROJECT_ACCESS_TOKEN }}
