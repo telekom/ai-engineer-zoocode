@@ -29,13 +29,13 @@ permissions:
 
 jobs:
   reapply:
-    uses: telekom/ai-engineer-fork-sync/.github/workflows/fork-sync.yml@0e1dd76db5b5ad60148f5935e4ff6a2870c54e6f
+    uses: telekom/ai-engineer-fork-sync/.github/workflows/fork-sync.yml@2567100863141380d26c98fd5dc4dcbe2a3a2643
     with:
       upstream_tag: ${{ inputs.UPSTREAM_TAG }}
       aie_ref: ${{ inputs.AIE_REF }}
       job: reapply
       fork_sync_engine_repo: telekom/ai-engineer-fork-sync
-      fork_sync_engine_ref: 0e1dd76db5b5ad60148f5935e4ff6a2870c54e6f
+      fork_sync_engine_ref: 2567100863141380d26c98fd5dc4dcbe2a3a2643
       fork_sync_cheap_model: ai-engineer/GLM-5.3-Flash
     secrets:
       PROJECT_ACCESS_TOKEN: ${{ secrets.PROJECT_ACCESS_TOKEN }}
