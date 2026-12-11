@@ -234,6 +234,7 @@ export async function exchangeCodeForTokens(code: string, codeVerifier: string):
 		code_verifier: codeVerifier,
 	})
 
+	/* [AIE] OpenAI Codex OAuth is disabled for compliance.
 	const response = await fetch(OPENAI_CODEX_OAUTH_CONFIG.tokenEndpoint, {
 		method: "POST",
 		headers: {
@@ -272,6 +273,10 @@ export async function exchangeCodeForTokens(code: string, codeVerifier: string):
 		email: tokenResponse.email,
 		accountId,
 	}
+	*/
+
+	// [AIE] OpenAI Codex OAuth is disabled for compliance.
+	throw new Error("[AIE] OpenAI Codex OAuth is disabled for compliance.")
 }
 
 /**
@@ -285,6 +290,7 @@ export async function refreshAccessToken(credentials: OpenAiCodexCredentials): P
 		refresh_token: credentials.refresh_token,
 	})
 
+	/* [AIE] OpenAI Codex OAuth is disabled for compliance.
 	const response = await fetch(OPENAI_CODEX_OAUTH_CONFIG.tokenEndpoint, {
 		method: "POST",
 		headers: {
@@ -325,6 +331,10 @@ export async function refreshAccessToken(credentials: OpenAiCodexCredentials): P
 		// Prefer newly extracted accountId, fall back to existing
 		accountId: newAccountId ?? credentials.accountId,
 	}
+	*/
+
+	// [AIE] OpenAI Codex OAuth is disabled for compliance.
+	throw new Error("[AIE] OpenAI Codex OAuth is disabled for compliance.")
 }
 
 /**

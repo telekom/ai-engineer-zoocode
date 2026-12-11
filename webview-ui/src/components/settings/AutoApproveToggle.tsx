@@ -86,7 +86,11 @@ export const AutoApproveToggle = ({ onToggle, ...props }: AutoApproveToggleProps
 
 	return (
 		<div className={cn("flex flex-row flex-wrap gap-2 py-2")}>
-			{Object.values(autoApproveSettingsConfig).map(({ key, descriptionKey, labelKey, icon, testId }) => (
+			{Object.values(autoApproveSettingsConfig)
+				// FOR AIE: Disable auto approval of terminal command execution —
+				// the execute toggle is hidden from the settings UI.
+				.filter(({ key }) => key !== "alwaysAllowExecute")
+				.map(({ key, descriptionKey, labelKey, icon, testId }) => (
 				<StandardTooltip key={key} content={t(descriptionKey || "")}>
 					<Button
 						variant={props[key] ? "primary" : "secondary"}

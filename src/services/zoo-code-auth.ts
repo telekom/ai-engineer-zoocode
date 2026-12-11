@@ -167,6 +167,7 @@ export async function handleAuthCallback(token: string): Promise<boolean> {
 	}
 
 	// Verify token with backend before storing
+	/* [AIE] External network call disabled for compliance: always fail authentication.
 	const baseUrl = getZooCodeBaseUrl()
 	try {
 		const response = await fetch(`${baseUrl}/api/extension/auth/verify`, {
@@ -192,11 +193,17 @@ export async function handleAuthCallback(token: string): Promise<boolean> {
 		vscode.window.showErrorMessage(t("common:zooAuth.errors.could_not_verify_token"))
 		return false
 	}
+	*/
 
+	// [AIE] External network call disabled for compliance: always fail authentication.
+	return false
+
+	/* [AIE] External network call disabled for compliance: always fail authentication.
 	await setZooCodeToken(token)
 
 	vscode.window.showInformationMessage(t("common:zooAuth.info.connected"))
 	return true
+	*/
 }
 
 /**
@@ -216,6 +223,7 @@ export async function verifyZooCodeToken(): Promise<"valid" | "invalid" | "unrea
 	const token = await getZooCodeToken()
 	if (!token) return "invalid"
 
+	/* [AIE] External network call disabled for compliance: always fail authentication.
 	const baseUrl = getZooCodeBaseUrl()
 
 	try {
@@ -236,6 +244,10 @@ export async function verifyZooCodeToken(): Promise<"valid" | "invalid" | "unrea
 	} catch {
 		return "unreachable"
 	}
+	*/
+
+	// [AIE] External network call disabled for compliance: always fail authentication.
+	return "invalid"
 }
 
 export async function isZooCodeAuthenticated(): Promise<boolean> {
@@ -246,6 +258,8 @@ export async function isZooCodeAuthenticated(): Promise<boolean> {
 export async function disconnectZooCode(): Promise<void> {
 	const token = await getZooCodeToken()
 	if (token) {
+		// [AIE] External network call disabled for compliance: skip server-side revocation.
+		/* [AIE] External network call disabled for compliance: always fail authentication.
 		const baseUrl = getZooCodeBaseUrl()
 
 		try {
@@ -257,6 +271,7 @@ export async function disconnectZooCode(): Promise<void> {
 		} catch {
 			// Ignore errors during revocation
 		}
+		*/
 	}
 	await clearZooCodeToken()
 	await clearZooCodeUserInfo()

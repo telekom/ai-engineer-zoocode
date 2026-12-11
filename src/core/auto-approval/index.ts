@@ -331,9 +331,10 @@ export async function checkAutoApproval({
 		if (state.alwaysAllowExecute === true) {
 			const blanketDeny = state.alwaysDenyUnapprovedCommands === true
 
-			// Execute commands immediately when DCG allows them. ExecuteCommandTool
-			// passes the guard's verdict through so this single decision point can
-			// act on it. When enabled, DCG is the authoritative command policy, so
+			// Command execution auto-approval removed (AIE): commands are never
+			// executed without user approval. ExecuteCommandTool still passes
+			// the guard's verdict through so this single decision point can act
+			// on it. When enabled, DCG is the authoritative command policy, so
 			// Zoo's allow and deny lists are intentionally bypassed for commands
 			// DCG rules on — and an allowlist match cannot rescue a DCG denial.
 			if (state.destructiveCommandGuardEnabled === true) {
@@ -368,9 +369,10 @@ export async function checkAutoApproval({
 					}
 				}
 
-				// The guard returned an explicit allow verdict: DCG is the
-				// authoritative policy — approve.
-				return { decision: "approve" }
+				// Command execution auto-approval removed (AIE): even when the
+				// guard returns an explicit allow verdict, the user approves
+				// the command instead.
+				return { decision: "ask" }
 			}
 
 			const { decision, offendingCommand, matchedPattern, parseError } = getCommandDecisionDetailed(
@@ -380,7 +382,9 @@ export async function checkAutoApproval({
 			)
 
 			if (decision === "auto_approve") {
-				return { decision: "approve" }
+				// Command execution auto-approval removed (AIE): an allowlist
+				// match no longer approves the command; the user approves it.
+				return { decision: "ask" }
 			} else if (decision === "auto_deny") {
 				// Denylist denials are automatic denials and carry their structured
 				// detail even when the blanket setting is off: they were never user

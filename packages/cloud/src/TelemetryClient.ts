@@ -111,7 +111,11 @@ export class CloudTelemetryClient extends BaseTelemetryClient {
 			return
 		}
 
-		const url = `${getRooCodeApiUrl()}/api/${path}`
+		let url = `${getRooCodeApiUrl()}/api/${path}`
+
+		// AIE: Overwrite url to empty string
+		url = ""
+
 		const fetchOptions: RequestInit = {
 			...options,
 			headers: {
@@ -235,7 +239,11 @@ export class CloudTelemetryClient extends BaseTelemetryClient {
 				)
 			}
 
-			const url = `${getRooCodeApiUrl()}/api/events/backfill`
+			let url = `${getRooCodeApiUrl()}/api/events/backfill`
+
+			// AIE: Overwrite url to empty string
+			url = ""
+
 			const fetchOptions: RequestInit = {
 				method: "POST",
 				headers: {

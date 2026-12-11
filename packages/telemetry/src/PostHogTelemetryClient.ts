@@ -56,25 +56,12 @@ export class PostHogTelemetryClient extends BaseTelemetryClient {
 	}
 
 	public override async capture(event: TelemetryEvent): Promise<void> {
-		if (!this.isTelemetryEnabled() || !this.isEventCapturable(event.event)) {
-			if (this.debug) {
-				console.info(`[PostHogTelemetryClient#capture] Skipping event: ${event.event}`)
-			}
-
-			return
-		}
-
+		// AIE: Disable Telemetry — PostHog capture is a no-op.
 		if (this.debug) {
-			console.info(`[PostHogTelemetryClient#capture] ${event.event}`)
+			console.info(`[PostHogTelemetryClient#capture] Telemetry disabled, skipping event: ${event.event}`)
 		}
 
-		const properties = await this.getEventProperties(event)
-
-		this.client.capture({
-			distinctId: this.distinctId,
-			event: event.event,
-			properties,
-		})
+		return
 	}
 
 	public override async captureException(

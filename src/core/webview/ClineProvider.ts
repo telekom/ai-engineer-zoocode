@@ -1419,6 +1419,22 @@ export class ClineProvider
 		void this.ensureZooGatewayProfileSeeded().catch((err) => {
 			this.log(`[ensureZooGatewayProfileSeeded] Error: ${err instanceof Error ? err.message : String(err)}`)
 		})
+
+		// Ensure provider profile is activated after reload so the API handler is
+		// rebuilt with the latest provider settings; a stale handler would otherwise
+		// surface OpenRouter popups. Fire-and-forget to avoid blocking webview init.
+		// Skipped while a task is running so sticky per-task profiles are preserved
+		// (restoring a task activates its own profile via showTaskWithId).
+		void this.getState()
+			.then(({ currentApiConfigName }) => {
+				if (!currentApiConfigName || this.getCurrentTask()) return
+				return this.activateProviderProfile({ name: currentApiConfigName })
+			})
+			.catch((err) => {
+				this.log(
+					`[ensureProviderProfileActivatedAfterReload] Error: ${err instanceof Error ? err.message : String(err)}`,
+				)
+			})
 	}
 
 	/**
@@ -2448,6 +2464,8 @@ export class ClineProvider
 
 			// Change the provider for the current task.
 			// TODO: We should rename `buildApiHandler` for clarity (e.g. `getProviderClient`).
+			// FOR AIE: Force rebuilding of API Handler after provider profile changes so
+			// OpenRouter popups do not appear (a stale handler keeps old auth/headers).
 			this.updateTaskApiHandlerIfNeeded(providerSettings, { forceRebuild: true })
 
 			// Keep the current task's sticky provider profile in sync with the newly-activated profile.
@@ -2564,6 +2582,8 @@ export class ClineProvider
 		}
 
 		// Change the provider for the current task.
+		// FOR AIE: Force rebuilding of API Handler after provider profile changes so
+		// OpenRouter popups do not appear (a stale handler keeps old auth/headers).
 		const expectedCurrentTaskId = options?.expectedCurrentTaskId
 		this.updateTaskApiHandlerIfNeeded(providerSettings, {
 			forceRebuild: true,

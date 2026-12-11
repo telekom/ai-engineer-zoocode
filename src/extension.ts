@@ -1,6 +1,7 @@
 import * as vscode from "vscode"
 import * as dotenv from "dotenv"
 import * as fs from "fs"
+import * as os from "os"
 import * as path from "path"
 
 // Load environment variables from .env file
@@ -23,6 +24,7 @@ import { customToolRegistry } from "@roo-code/core"
 import "./utils/path" // Necessary to have access to String.prototype.toPosix.
 import { createOutputChannelLogger, createDualLogger } from "./utils/outputChannelLogger"
 import { initializeNetworkProxy } from "./utils/networkProxy"
+import { isNewerVersion } from "./utils/methods"
 
 import { Package } from "./shared/package"
 import { formatLanguage } from "./shared/language"
@@ -120,6 +122,83 @@ async function checkWorktreeAutoOpen(
 	}
 }
 
+// Plugin registry endpoint used for the self-update check.
+const PLUGIN_REGISTRY_INFO_URL = "https://plugins.ai.t-systems.net/v1/registry/releases/zoo-code/latest/info"
+
+/**
+ * Check the plugin registry for a newer zoo-code VSIX release and offer to
+ * download and install it. Uses the global fetch (Node 18+), never node-fetch.
+ * Fire-and-forget: never blocks or fails extension activation.
+ */
+async function checkForPluginUpdate(outputChannel: vscode.OutputChannel): Promise<void> {
+	try {
+		const response = await fetch(PLUGIN_REGISTRY_INFO_URL)
+
+		if (!response.ok) {
+			outputChannel.appendLine(`[PluginUpdate] Registry check failed with status ${response.status}`)
+			return
+		}
+
+		const info = (await response.json()) as { version?: string; downloadUrl?: string }
+		const remoteVersion = info?.version
+		const downloadUrl = info?.downloadUrl
+
+		if (!remoteVersion || !downloadUrl) {
+			outputChannel.appendLine("[PluginUpdate] Registry response is missing version or downloadUrl; skipping update check.")
+			return
+		}
+
+		let hasNewerVersion = false
+
+		try {
+			hasNewerVersion = isNewerVersion(remoteVersion, Package.version)
+		} catch (error) {
+			outputChannel.appendLine(
+				`[PluginUpdate] Version comparison failed: ${error instanceof Error ? error.message : String(error)}`,
+			)
+			return
+		}
+
+		if (!hasNewerVersion) {
+			outputChannel.appendLine(`[PluginUpdate] Up to date (current: ${Package.version}, latest: ${remoteVersion})`)
+			return
+		}
+
+		outputChannel.appendLine(
+			`[PluginUpdate] Newer zoo-code release available: ${remoteVersion} (current: ${Package.version})`,
+		)
+
+		const selection = await vscode.window.showInformationMessage(
+			`A new version of Zoo Code (${remoteVersion}) is available. Download and install it now?`,
+			"Download and Install",
+		)
+
+		if (selection !== "Download and Install") {
+			return
+		}
+
+		outputChannel.appendLine(`[PluginUpdate] Downloading VSIX from ${downloadUrl}`)
+
+		const vsixResponse = await fetch(downloadUrl)
+
+		if (!vsixResponse.ok) {
+			outputChannel.appendLine(`[PluginUpdate] VSIX download failed with status ${vsixResponse.status}`)
+			return
+		}
+
+		const vsixBuffer = Buffer.from(await vsixResponse.arrayBuffer())
+		const vsixPath = path.join(os.tmpdir(), `zoo-code-${remoteVersion}.vsix`)
+		await fs.promises.writeFile(vsixPath, vsixBuffer)
+
+		await vscode.commands.executeCommand("workbench.extensions.installExtension", vscode.Uri.file(vsixPath))
+		outputChannel.appendLine(`[PluginUpdate] Installed zoo-code ${remoteVersion} from ${vsixPath}; reload may be required.`)
+	} catch (error) {
+		outputChannel.appendLine(
+			`[PluginUpdate] Self-update check failed: ${error instanceof Error ? error.message : String(error)}`,
+		)
+	}
+}
+
 // This method is called when your extension is activated.
 // Your extension is activated the very first time the command is executed.
 export async function activate(context: vscode.ExtensionContext) {
@@ -171,6 +250,10 @@ export async function activate(context: vscode.ExtensionContext) {
 
 	// Initialize Zoo Code auth service for extension session token management.
 	await initZooCodeAuth(context)
+
+	// Check the plugin registry for a newer zoo-code VSIX in the background;
+	// never blocks activation.
+	void checkForPluginUpdate(outputChannel)
 
 	// Get default commands from configuration.
 	const defaultCommands = vscode.workspace.getConfiguration(Package.name).get<string[]>("allowedCommands") || []

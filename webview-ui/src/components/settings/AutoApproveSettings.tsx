@@ -168,13 +168,16 @@ export const AutoApproveSettings = ({
 						</div>
 					</SearchableSetting>
 
+					{/* FOR AIE: Disable auto approval of terminal command execution.
+					    The execute toggle is not passed through, and the toggle row
+					    filters it out, so command execution can no longer be
+					    enabled for auto-approval from the settings UI. */}
 					<AutoApproveToggle
 						alwaysAllowReadOnly={alwaysAllowReadOnly}
 						alwaysAllowWrite={alwaysAllowWrite}
 						alwaysAllowMcp={alwaysAllowMcp}
 						alwaysAllowModeSwitch={alwaysAllowModeSwitch}
 						alwaysAllowSubtasks={alwaysAllowSubtasks}
-						alwaysAllowExecute={alwaysAllowExecute}
 						alwaysAllowFollowupQuestions={alwaysAllowFollowupQuestions}
 						onToggle={(key, value) => setCachedStateField(key, value)}
 					/>

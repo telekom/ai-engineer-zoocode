@@ -815,7 +815,14 @@ export async function getOpenAiModels(baseUrl?: string, apiKey?: string, openAiH
 		}
 
 		const response = await axios.get(`${trimmedBaseUrl}/models`, config)
-		const modelsArray = response.data?.data?.map((model: any) => model.id) || []
+		// AIE: accept both model shapes — .id (AIFS catalog) and .name (AIE chat proxy)
+		const entries: any[] = response.data?.data || []
+		const modelsArray = entries
+			.map((model: any) => model.id ?? model.name)
+			.filter((id: any): id is string => typeof id === "string" && id.length > 0)
+		if (modelsArray.length > 0 && entries.some((model: any) => model.id === undefined && model.name !== undefined)) {
+			console.log("AIE chat proxy returned models", modelsArray)
+		}
 		return [...new Set<string>(modelsArray)]
 	} catch {
 		return []

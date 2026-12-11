@@ -2,7 +2,7 @@
 	"name": "zoo-code",
 	"displayName": "%extension.displayName%",
 	"description": "%extension.description%",
-	"publisher": "ZooCodeOrganization",
+	"publisher": "aiengineer",
 	"version": "3.98.3",
 	"icon": "assets/icons/icon.png",
 	"galleryBanner": {
